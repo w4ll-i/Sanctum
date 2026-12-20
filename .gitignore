@@ -1,0 +1,11 @@
+# Dependencies
+node_modules/
+**/node_modules/
+.env
+backend/data/
+frontend/dist/
+nginx/certs/
+
+# Rust / WASM
+/target
+crates/wasm/pkg/
