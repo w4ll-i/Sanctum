@@ -10,8 +10,9 @@ use thiserror::Error;
 /// decryption failed (bad key, tampered data, wrong AAD, ...).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CoreError {
-    /// Key-derivation parameters are below the enforced security floor.
-    #[error("key derivation parameters are below the security floor")]
+    /// Key-derivation parameters are outside the accepted range (below the
+    /// security floor or above the ceiling).
+    #[error("key derivation parameters are outside the accepted range")]
     WeakKdfParams,
     /// The master password does not unlock the account.
     #[error("wrong password")]

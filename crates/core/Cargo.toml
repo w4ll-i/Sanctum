@@ -5,8 +5,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Exposes `aead::seal_with_nonce` (caller-chosen nonce) for known-answer tests.
+# Never enable it in a shipped build: a reused nonce breaks XChaCha20-Poly1305.
+test-vectors = []
+
 [dependencies]
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4.4"
 hkdf = "0.13.0"
 # Not used directly: enables wiping of the HMAC/SHA-2 internal state (which holds the HKDF PRK).
@@ -17,3 +23,6 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 unicode-normalization = "0.1.26"
 zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.12.0"

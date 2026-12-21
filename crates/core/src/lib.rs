@@ -1,6 +1,7 @@
 //! Sanctum v2 core.
 #![forbid(unsafe_code)]
 
+pub mod aead;
 pub mod error;
 pub mod kdf;
 pub mod secret;

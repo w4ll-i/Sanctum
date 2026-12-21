@@ -37,6 +37,13 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # Known-answer tests need the `test-vectors` feature (deterministic nonces).
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+
       - name: Slow tests (release)
         run: cargo test --workspace --release -- --ignored
 
