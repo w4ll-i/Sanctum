@@ -3,11 +3,16 @@
 //! Used with `#[serde(with = "crate::encoding::<module>")]` so that every
 //! binary field of a stored or synchronized JSON structure has the same
 //! textual form. The alphabet is the URL-safe one and there is no `=` padding.
+//!
+//! The base64 text that a helper builds or reads on the way is wiped when it is
+//! dropped: some of these fields are secrets (for example a passkey's private
+//! key), and their base64 form is as sensitive as the bytes.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use zeroize::Zeroizing;
 
-fn encode_base64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
+fn encode_base64(bytes: &[u8]) -> Zeroizing<String> {
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn decode_base64<E: serde::de::Error>(text: &str) -> Result<Vec<u8>, E> {
@@ -19,6 +24,7 @@ fn decode_base64<E: serde::de::Error>(text: &str) -> Result<Vec<u8>, E> {
 /// `[u8; N]` as a base64url string; deserializing requires exactly `N` bytes.
 pub(crate) mod base64_array {
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer, const N: usize>(
         value: &[u8; N],
@@ -30,7 +36,8 @@ pub(crate) mod base64_array {
     pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
         deserializer: D,
     ) -> Result<[u8; N], D::Error> {
-        let bytes = super::decode_base64(&String::deserialize(deserializer)?)?;
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
+        let bytes = super::decode_base64(&text)?;
         bytes
             .try_into()
             .map_err(|_| D::Error::custom(format!("expected exactly {N} bytes")))
@@ -40,26 +47,29 @@ pub(crate) mod base64_array {
 /// `Vec<u8>` as a base64url string.
 pub(crate) mod base64_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&super::encode_base64(value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        super::decode_base64(&String::deserialize(deserializer)?)
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
+        super::decode_base64(&text)
     }
 }
 
 /// `Option<Vec<u8>>` as `null` or a base64url string.
 pub(crate) mod base64_option_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer>(
         value: &Option<Vec<u8>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match value {
-            Some(bytes) => serializer.serialize_some(&super::encode_base64(bytes)),
+            Some(bytes) => serializer.serialize_some::<str>(&super::encode_base64(bytes)),
             None => serializer.serialize_none(),
         }
     }
@@ -68,7 +78,7 @@ pub(crate) mod base64_option_bytes {
         deserializer: D,
     ) -> Result<Option<Vec<u8>>, D::Error> {
         Option::<String>::deserialize(deserializer)?
-            .map(|text| super::decode_base64(&text))
+            .map(|text| super::decode_base64(&Zeroizing::new(text)))
             .transpose()
     }
 }

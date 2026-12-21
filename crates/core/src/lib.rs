@@ -8,6 +8,8 @@ pub mod error;
 pub mod identity;
 pub mod kdf;
 pub mod secret;
+pub mod sync;
+pub mod vault;
 
 pub use error::CoreError;
 pub use secret::SecretKey32;
