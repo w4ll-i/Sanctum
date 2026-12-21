@@ -4,7 +4,7 @@ use sanctum_core::account::{
     AccountBundle,
 };
 use sanctum_core::aead::seal;
-use sanctum_core::kdf::{derive_master_key, derive_subkeys, KdfParams};
+use sanctum_core::kdf::{derive_master_key, hkdf32, KdfParams};
 use sanctum_core::{CoreError, SecretKey32};
 use uuid::Uuid;
 
@@ -103,14 +103,14 @@ fn handmade_bundle(plaintext: &[u8]) -> AccountBundle {
     let account_id = Uuid::from_bytes([0xA5; 16]);
     let salt = [9u8; 32];
     let master = derive_master_key(PASSWORD, &salt, &KDF).unwrap();
-    let subkeys = derive_subkeys(&master);
+    let wrap_key = hkdf32(master.expose(), b"sanctum/v2/wrap");
     let aad = [b"sanctum/v2/account".as_slice(), account_id.as_bytes()].concat();
     AccountBundle {
         version: 2,
         account_id,
         salt,
         kdf: KDF,
-        wrapped_account_key: seal(&subkeys.wrap_key, plaintext, &aad),
+        wrapped_account_key: seal(&wrap_key, plaintext, &aad),
         recovery_wrapped_account_key: None,
     }
 }
@@ -219,7 +219,11 @@ fn recovery_code_format() {
     let (mut bundle, acc) = new_account();
     let code = add_recovery_key(&acc, &mut bundle);
     let format = Regex::new(r"^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){12}$").unwrap();
-    assert!(format.is_match(&code), "unexpected code format: {code}");
+    assert!(
+        format.is_match(&code),
+        "unexpected code format: {}",
+        code.as_str()
+    );
     assert_eq!(code.len(), 52 + 12);
     assert!(bundle.recovery_wrapped_account_key.is_some());
 
@@ -502,4 +506,40 @@ fn bundle_deserialization_rejects_bad_binary_fields() {
     let mut bad = good;
     bad["recovery_wrapped_account_key"] = "***".into();
     assert!(serde_json::from_value::<AccountBundle>(bad).is_err());
+}
+
+#[test]
+fn bundle_json_without_recovery_field_means_none() {
+    let (bundle, acc) = new_account();
+    let mut json = serde_json::to_value(&bundle).unwrap();
+    json.as_object_mut()
+        .unwrap()
+        .remove("recovery_wrapped_account_key")
+        .expect("field is serialized");
+
+    let back: AccountBundle = serde_json::from_value(json).unwrap();
+    assert!(back.recovery_wrapped_account_key.is_none());
+    assert_eq!(back, bundle);
+    assert_eq!(
+        unlock(PASSWORD, &back).unwrap().account_key(),
+        acc.account_key()
+    );
+}
+
+#[test]
+fn recovery_code_is_returned_in_a_wiping_buffer() {
+    // `Zeroizing<String>` derefs to `&str`; this pins the return type.
+    let (mut bundle, acc) = new_account();
+    let code: zeroize::Zeroizing<String> = add_recovery_key(&acc, &mut bundle);
+    let text: &str = &code;
+    assert_eq!(text.len(), 64);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "does not belong to this bundle")]
+fn add_recovery_key_rejects_account_of_another_bundle_in_debug_builds() {
+    let (mut bundle, _) = new_account();
+    let (_, other_acc) = new_account();
+    let _ = add_recovery_key(&other_acc, &mut bundle);
 }

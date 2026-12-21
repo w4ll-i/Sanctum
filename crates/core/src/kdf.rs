@@ -1,5 +1,12 @@
 //! Key derivation: master password to master key (Argon2id), master key to
 //! purpose-specific sub-keys (HKDF-SHA-512).
+//!
+//! The sub-keys (`SubKeys`, `derive_subkeys`) are crate-private on purpose:
+//! the `auth_key` that proves the password to the server must only come out of
+//! the [`account`](crate::account) functions, so that a caller cannot obtain
+//! one without going through a successful unwrap of the account key (`unlock`)
+//! or an existing [`UnlockedAccount`](crate::account::UnlockedAccount). This is
+//! a guarantee of the public API surface, not a cryptographic one.
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
@@ -69,12 +76,14 @@ impl KdfParams {
 }
 
 /// Sub-keys derived from the master key, one per purpose.
-pub struct SubKeys {
-    /// Unwraps the vault key.
-    pub wrap_key: SecretKey32,
+///
+/// Crate-private: see the module documentation.
+pub(crate) struct SubKeys {
+    /// Unwraps the account key.
+    pub(crate) wrap_key: SecretKey32,
     /// Proves knowledge of the password to the server without revealing the
     /// master key.
-    pub auth_key: SecretKey32,
+    pub(crate) auth_key: SecretKey32,
 }
 
 /// Derives the 32-byte master key from the master password.
@@ -130,7 +139,10 @@ pub fn derive_master_key(
 ///
 /// HKDF-SHA-512 without salt; the `info` strings (`sanctum/v2/wrap`,
 /// `sanctum/v2/auth`) separate the two purposes.
-pub fn derive_subkeys(master: &SecretKey32) -> SubKeys {
+///
+/// Crate-private: only the [`account`](crate::account) functions hand out an
+/// `auth_key`.
+pub(crate) fn derive_subkeys(master: &SecretKey32) -> SubKeys {
     SubKeys {
         wrap_key: hkdf32(master.expose(), b"sanctum/v2/wrap"),
         auth_key: hkdf32(master.expose(), b"sanctum/v2/auth"),
@@ -150,4 +162,60 @@ pub fn hkdf32(ikm: &[u8], info: &[u8]) -> SecretKey32 {
     hkdf.expand(info, key.as_mut_bytes())
         .expect("32 bytes is within the HKDF-SHA-512 output limit");
     key
+}
+
+// Unit tests for the crate-private sub-key derivation (moved here from
+// `tests/kdf.rs` when `derive_subkeys` stopped being public).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex32(s: &str) -> [u8; 32] {
+        assert_eq!(s.len(), 64);
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn subkeys_are_distinct() {
+        let master = SecretKey32::from_bytes([42u8; 32]);
+        let subkeys = derive_subkeys(&master);
+        assert_ne!(subkeys.wrap_key, subkeys.auth_key);
+        assert_ne!(subkeys.wrap_key, master);
+        assert_ne!(subkeys.auth_key, master);
+    }
+
+    #[test]
+    fn subkeys_use_the_documented_info_labels() {
+        let master = SecretKey32::from_bytes([42u8; 32]);
+        let subkeys = derive_subkeys(&master);
+        assert_eq!(
+            subkeys.wrap_key,
+            hkdf32(master.expose(), b"sanctum/v2/wrap")
+        );
+        assert_eq!(
+            subkeys.auth_key,
+            hkdf32(master.expose(), b"sanctum/v2/auth")
+        );
+    }
+
+    // Known-answer test; the expected values come from independent
+    // implementations (OpenSSL Argon2id, HMAC-SHA-512 for HKDF), not this crate.
+    #[test]
+    fn full_derivation_chain_known_answer() {
+        let salt: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let master = derive_master_key("caf\u{e9} s\u{e9}same", &salt, &KdfParams::MIN).unwrap();
+        let subkeys = derive_subkeys(&master);
+        assert_eq!(
+            subkeys.wrap_key.expose(),
+            &hex32("105acf2ad42542594f46d78656573734bbaeb52268bb5d28b2a640f996198742")
+        );
+        assert_eq!(
+            subkeys.auth_key.expose(),
+            &hex32("6d12851ca904de3a9ff8ebf38278f724b3f418ff383631b6672dff6eb3d874bb")
+        );
+    }
 }

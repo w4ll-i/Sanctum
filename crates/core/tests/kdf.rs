@@ -1,5 +1,5 @@
-use sanctum_core::kdf::{derive_master_key, derive_subkeys, hkdf32, KdfParams};
-use sanctum_core::{CoreError, SecretKey32};
+use sanctum_core::kdf::{derive_master_key, hkdf32, KdfParams};
+use sanctum_core::CoreError;
 
 const SALT: [u8; 32] = [7u8; 32];
 
@@ -177,29 +177,6 @@ fn nfc_and_nfd_passwords_derive_same_key() {
     assert_eq!(nfc, nfd);
 }
 
-#[test]
-fn subkeys_are_distinct() {
-    let master = SecretKey32::from_bytes([42u8; 32]);
-    let subkeys = derive_subkeys(&master);
-    assert_ne!(subkeys.wrap_key, subkeys.auth_key);
-    assert_ne!(subkeys.wrap_key, master);
-    assert_ne!(subkeys.auth_key, master);
-}
-
-#[test]
-fn subkeys_use_the_documented_info_labels() {
-    let master = SecretKey32::from_bytes([42u8; 32]);
-    let subkeys = derive_subkeys(&master);
-    assert_eq!(
-        subkeys.wrap_key,
-        hkdf32(master.expose(), b"sanctum/v2/wrap")
-    );
-    assert_eq!(
-        subkeys.auth_key,
-        hkdf32(master.expose(), b"sanctum/v2/auth")
-    );
-}
-
 // Known-answer tests. Expected values were produced by independent
 // implementations (OpenSSL Argon2id through `cryptography`, and HMAC-SHA-512
 // from Python's standard library for HKDF), not by this crate.
@@ -236,20 +213,5 @@ fn hkdf32_known_answer() {
     assert_eq!(
         key.expose(),
         &hex32("66de500ec6bf7f52827528b426db7f5c3e97f75efef54dd1def863d7d5caa4af")
-    );
-}
-
-#[test]
-fn full_derivation_chain_known_answer() {
-    let salt: [u8; 32] = core::array::from_fn(|i| i as u8);
-    let master = derive_master_key("caf\u{e9} s\u{e9}same", &salt, &KdfParams::MIN).unwrap();
-    let subkeys = derive_subkeys(&master);
-    assert_eq!(
-        subkeys.wrap_key.expose(),
-        &hex32("105acf2ad42542594f46d78656573734bbaeb52268bb5d28b2a640f996198742")
-    );
-    assert_eq!(
-        subkeys.auth_key.expose(),
-        &hex32("6d12851ca904de3a9ff8ebf38278f724b3f418ff383631b6672dff6eb3d874bb")
     );
 }

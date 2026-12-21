@@ -20,6 +20,16 @@
 //! - `wrapped_account_key`: AAD `b"sanctum/v2/account" || account_id`
 //! - `recovery_wrapped_account_key`: AAD `b"sanctum/v2/account-recovery" || account_id`
 //!
+//! # The `auth_key` only comes out of an account
+//!
+//! The sub-key derivation of [`kdf`](crate::kdf) is crate-private. An
+//! `auth_key` is therefore only ever returned inside an [`UnlockedAccount`],
+//! and one is only built after the account key has been unwrapped
+//! ([`unlock`], [`recover`], [`rotate_account_key`]) or freshly created
+//! ([`create_account`], [`change_password`]). Nobody can derive an `auth_key`
+//! from a password alone and present it to a server without first proving that
+//! the password opens the bundle.
+//!
 //! # Preconditions shared by the functions taking an [`UnlockedAccount`]
 //!
 //! The `acc` argument must be the account obtained from the *same* `bundle`
@@ -32,6 +42,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::aead::{open, seal};
 use crate::kdf::{derive_master_key, derive_subkeys, hkdf32, KdfParams, SubKeys};
@@ -65,8 +76,9 @@ pub struct AccountBundle {
     /// The account key sealed under the password-derived wrap key.
     #[serde(with = "base64_bytes")]
     pub wrapped_account_key: Vec<u8>,
-    /// The account key sealed under the recovery code, if one was issued.
-    #[serde(with = "base64_option_bytes")]
+    /// The account key sealed under the recovery code, if one was issued. May
+    /// be `null` or omitted in JSON (both mean no recovery key).
+    #[serde(default, with = "base64_option_bytes")]
     pub recovery_wrapped_account_key: Option<Vec<u8>>,
 }
 
@@ -177,12 +189,22 @@ pub fn change_password(
 /// once, to be stored offline. Calling this again replaces the previous code,
 /// which stops working.
 ///
+/// The code is returned in a buffer that is wiped when dropped (it derefs to
+/// `&str`).
+///
 /// `acc` must come from `bundle` (see the module documentation).
 ///
 /// # Panics
 ///
-/// Panics if the OS random number generator is unavailable.
-pub fn add_recovery_key(acc: &UnlockedAccount, bundle: &mut AccountBundle) -> String {
+/// - Panics if the OS random number generator is unavailable.
+/// - In debug builds, panics if `acc` does not belong to `bundle` (different
+///   `account_id`): this function cannot report an error, and the mismatch is a
+///   programming error, not external input.
+pub fn add_recovery_key(acc: &UnlockedAccount, bundle: &mut AccountBundle) -> Zeroizing<String> {
+    debug_assert_eq!(
+        acc.account_id, bundle.account_id,
+        "unlocked account does not belong to this bundle"
+    );
     let code_bytes = SecretKey32::random();
     let wrap_key = hkdf32(code_bytes.expose(), RECOVERY_INFO);
     bundle.recovery_wrapped_account_key = Some(seal(
@@ -422,10 +444,12 @@ const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_SYMBOLS: usize = 52;
 const CODE_GROUP: usize = 4;
 
-fn encode_recovery_code(bytes: &[u8; 32]) -> String {
+fn encode_recovery_code(bytes: &[u8; 32]) -> Zeroizing<String> {
     // Capacity for the whole code so that it is never reallocated (which would
     // leave an unwiped copy behind).
-    let mut code = String::with_capacity(CODE_SYMBOLS + CODE_SYMBOLS / CODE_GROUP - 1);
+    let mut code = Zeroizing::new(String::with_capacity(
+        CODE_SYMBOLS + CODE_SYMBOLS / CODE_GROUP - 1,
+    ));
     let (mut buffer, mut bits, mut symbols) = (0u32, 0u32, 0usize);
     for &byte in bytes {
         buffer = (buffer << 8) | u32::from(byte);
@@ -568,19 +592,19 @@ mod tests {
         // Independent computation (big-integer base32, zero-padded to 260 bits).
         let sequential: [u8; 32] = core::array::from_fn(|i| i as u8);
         assert_eq!(
-            encode_recovery_code(&sequential),
+            encode_recovery_code(&sequential).as_str(),
             "000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFG"
         );
         assert_eq!(
-            encode_recovery_code(&[0u8; 32]),
+            encode_recovery_code(&[0u8; 32]).as_str(),
             "0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000"
         );
         assert_eq!(
-            encode_recovery_code(&[0xFF; 32]),
+            encode_recovery_code(&[0xFF; 32]).as_str(),
             "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZG"
         );
         assert_eq!(
-            encode_recovery_code(&[0xA5; 32]),
+            encode_recovery_code(&[0xA5; 32]).as_str(),
             "MPJT-B9D5-MPJT-B9D5-MPJT-B9D5-MPJT-B9D5-MPJT-B9D5-MPJT-B9D5-MPJG"
         );
     }
