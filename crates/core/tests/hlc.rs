@@ -312,10 +312,12 @@ fn drift_check_does_not_overflow_near_u64_max() {
     // `now + MAX_DRIFT_MS` would overflow: it saturates instead of panicking.
     let now = u64::MAX - 5;
     clock.observe(&hlc(u64::MAX, 0, 2), now).unwrap();
-    assert_eq!(clock.last().wall_ms, u64::MAX);
-    // Whatever happens next must not panic either.
-    let _ = clock.tick(now);
-    let _ = clock.observe(&hlc(u64::MAX, u32::MAX, 2), now);
+    assert_eq!(clock.last(), hlc(u64::MAX, 1, 1));
+
+    // Whatever happens next must not panic, nor move the clock backwards.
+    assert_eq!(clock.tick(now), hlc(u64::MAX, 2, 1));
+    clock.observe(&hlc(u64::MAX, u32::MAX, 2), now).unwrap();
+    assert_eq!(clock.last(), hlc(u64::MAX, u32::MAX, 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -354,12 +356,51 @@ fn counter_overflow_advances_wall_on_observe() {
     clock.observe(&hlc(NOW + 10, u32::MAX, 2), NOW).unwrap();
     assert_eq!(clock.last(), hlc(NOW + 11, 0, 1));
     assert!(clock.tick(NOW) > hlc(NOW + 10, u32::MAX, 2));
+
+    // Local counter at the limit, local wall alone in the lead (the remote
+    // timestamp and the system clock are both behind).
+    let mut clock = HlcClock::restore(device(1), hlc(NOW, u32::MAX, 1));
+    clock.observe(&hlc(NOW - 10, 5, 2), NOW - 5).unwrap();
+    assert_eq!(clock.last(), hlc(NOW + 1, 0, 1));
+    assert!(clock.tick(NOW - 5) > hlc(NOW, u32::MAX, 1));
 }
 
 #[test]
-fn counter_overflow_at_the_end_of_time_does_not_panic() {
-    let mut clock = HlcClock::restore(device(1), hlc(u64::MAX, u32::MAX, 1));
-    // Nothing is left to advance: the clock saturates rather than panic.
+fn counter_overflow_at_the_last_millisecond_is_still_strict() {
+    // One step before the end of time: still strictly increasing.
+    let mut clock = HlcClock::restore(device(1), hlc(u64::MAX - 1, u32::MAX, 1));
+    assert_eq!(clock.tick(NOW), hlc(u64::MAX, 0, 1));
+
+    let mut clock = HlcClock::restore(device(1), hlc(u64::MAX, u32::MAX - 1, 1));
+    assert_eq!(clock.tick(NOW), hlc(u64::MAX, u32::MAX, 1));
+}
+
+#[test]
+fn clock_holds_at_the_end_of_time() {
+    // At the absolute maximum nothing is left to advance: the clock holds at
+    // (u64::MAX, u32::MAX). It never panics and never goes back (in particular
+    // not to counter 0).
+    let max = hlc(u64::MAX, u32::MAX, 1);
+    let mut clock = HlcClock::restore(device(1), max);
+
+    let before = clock.last();
     let stamp = clock.tick(NOW);
-    assert_eq!(stamp.wall_ms, u64::MAX);
+    assert!(stamp >= before, "{stamp:?} must not be before {before:?}");
+    assert_eq!(stamp, max);
+    assert_eq!(clock.last(), max);
+
+    // A remote timestamp that far ahead is refused with a realistic `now`...
+    let remote = hlc(u64::MAX, u32::MAX, 2);
+    let err = clock.observe(&remote, NOW).unwrap_err();
+    assert!(is_clock_skew(&err), "{err:?}");
+    assert!(clock.last() >= before);
+
+    // ... and accepted when the system clock is itself at the end of time.
+    clock.observe(&remote, u64::MAX).unwrap();
+    assert!(clock.last() >= before);
+    assert_eq!(clock.last(), max);
+
+    // A lower remote counter at the same wall time does not pull it back either.
+    clock.observe(&hlc(u64::MAX, 3, 2), u64::MAX).unwrap();
+    assert_eq!(clock.last(), max);
 }

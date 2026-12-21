@@ -64,19 +64,30 @@ impl Hlc {
 /// The hybrid logical clock of one device.
 ///
 /// Holds the last timestamp it produced or observed; the next one is always
-/// strictly greater. The clock keeps its own [`DeviceId`] in every timestamp it
-/// produces: observing a remote timestamp never adopts the remote device.
+/// strictly greater, except at the absolute maximum (see below). The clock keeps
+/// its own [`DeviceId`] in every timestamp it produces: observing a remote
+/// timestamp never adopts the remote device.
 ///
 /// To resume after a restart, persist [`HlcClock::last`] and hand it back to
 /// [`HlcClock::restore`].
+///
+/// The clock is deliberately neither `Copy` nor `Clone`: two copies of a
+/// generator would emit identical timestamps.
 ///
 /// # Counter overflow
 ///
 /// If the counter would pass `u32::MAX`, the wall time advances by one
 /// millisecond and the counter restarts at 0: the new timestamp is still
-/// greater, and nothing panics. (At `wall_ms == u64::MAX` there is nothing left
-/// to advance and the clock saturates; that is some 584 million years away.)
-#[derive(Clone, Copy, Debug)]
+/// greater, and nothing panics.
+///
+/// # End of time
+///
+/// Timestamps are strictly increasing everywhere except at the absolute
+/// maximum, `(u64::MAX, u32::MAX)`. There, nothing is left to advance, so the
+/// clock holds: it stays at that value (never decreases, never panics). That
+/// is some 584 million years away, unless a corrupt state is restored (see
+/// [`HlcClock::restore`]).
+#[derive(Debug)]
 pub struct HlcClock {
     last: Hlc,
 }
@@ -97,6 +108,13 @@ impl HlcClock {
     /// [`HlcClock::last`]), for instance after a restart.
     ///
     /// The clock always stamps with `device`, whatever `last.device` says.
+    ///
+    /// `last` is trusted as is: this module cannot tell a legitimate timestamp
+    /// from a corrupt or tampered one. A persisted `last` that is far ahead of
+    /// the system clock would drag every later [`HlcClock::tick`] into the
+    /// future (the drift guard of [`HlcClock::observe`] does not apply here), so
+    /// callers must sanity-check it against the system clock (for instance
+    /// against [`MAX_DRIFT_MS`]) before restoring it.
     pub fn restore(device: DeviceId, last: Hlc) -> Self {
         Self {
             last: Hlc { device, ..last },
@@ -104,6 +122,10 @@ impl HlcClock {
     }
 
     /// The last timestamp this clock produced or observed.
+    ///
+    /// After [`HlcClock::observe`], this is the merged stamp (the wall time and
+    /// counter that follow both the local clock and the remote timestamp),
+    /// carrying this clock's own device id, not the remote one.
     pub fn last(&self) -> Hlc {
         self.last
     }
@@ -112,6 +134,8 @@ impl HlcClock {
     ///
     /// The result is strictly greater than every timestamp this clock produced
     /// before, whatever `now_ms` is, including when the system clock went back.
+    /// The only exception is the absolute maximum, where the clock holds (see
+    /// the type documentation).
     pub fn tick(&mut self, now_ms: u64) -> Hlc {
         let wall_ms = self.last.wall_ms.max(now_ms);
         let (wall_ms, counter) = if wall_ms == self.last.wall_ms {
@@ -159,10 +183,12 @@ impl HlcClock {
 }
 
 /// The `(wall_ms, counter)` that follows `(wall_ms, counter)`; on counter
-/// overflow, the next millisecond.
+/// overflow, the next millisecond. At `(u64::MAX, u32::MAX)` there is no
+/// successor: the input is returned unchanged, so the result is never smaller.
 fn next_counter(wall_ms: u64, counter: u32) -> (u64, u32) {
-    match counter.checked_add(1) {
-        Some(counter) => (wall_ms, counter),
-        None => (wall_ms.saturating_add(1), 0),
+    match (counter.checked_add(1), wall_ms.checked_add(1)) {
+        (Some(counter), _) => (wall_ms, counter),
+        (None, Some(wall_ms)) => (wall_ms, 0),
+        (None, None) => (wall_ms, counter),
     }
 }
