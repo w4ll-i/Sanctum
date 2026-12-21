@@ -44,6 +44,36 @@ pub(crate) mod base64_array {
     }
 }
 
+/// `Vec<[u8; N]>` as an array of base64url strings; deserializing requires
+/// exactly `N` bytes in each.
+pub(crate) mod base64_array_list {
+    use serde::{de::Error, ser::SerializeSeq, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, const N: usize>(
+        value: &[[u8; N]],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(value.len()))?;
+        for item in value {
+            seq.serialize_element(&*super::encode_base64(item))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        deserializer: D,
+    ) -> Result<Vec<[u8; N]>, D::Error> {
+        Vec::<String>::deserialize(deserializer)?
+            .iter()
+            .map(|text| {
+                super::decode_base64(text)?
+                    .try_into()
+                    .map_err(|_| D::Error::custom(format!("expected exactly {N} bytes")))
+            })
+            .collect()
+    }
+}
+
 /// `Vec<u8>` as a base64url string.
 pub(crate) mod base64_bytes {
     use serde::{Deserialize, Deserializer, Serializer};

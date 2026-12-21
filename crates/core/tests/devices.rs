@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use proptest::prelude::*;
-use sanctum_core::devices::{sign_op, DeviceList, DeviceOp, SignedDeviceOp};
-use sanctum_core::identity::{DeviceId, DeviceIdentity, DevicePublic};
+use sanctum_core::devices::{sign_op, DeviceList, DeviceOp, SignedDeviceOp, MAX_PENDING_OPS};
+use sanctum_core::identity::{DeviceId, DeviceIdentity, DevicePublic, HybridSignature};
 use sanctum_core::sync::hlc::Hlc;
 use sanctum_core::CoreError;
 use uuid::Uuid;
@@ -71,12 +71,26 @@ fn add(signer: usize, target: usize, name: &str, wall_ms: u64) -> SignedDeviceOp
     )
 }
 
+/// A revocation that honors none of the target's ops.
 fn revoke(signer: usize, target: usize, wall_ms: u64) -> SignedDeviceOp {
+    revoke_honoring(signer, target, wall_ms, &[])
+}
+
+/// A revocation that honors exactly the given ops (of the target).
+fn revoke_honoring(
+    signer: usize,
+    target: usize,
+    wall_ms: u64,
+    honored: &[&SignedDeviceOp],
+) -> SignedDeviceOp {
+    let mut honored: Vec<[u8; 32]> = honored.iter().map(|op| op.digest()).collect();
+    honored.sort_unstable();
     sign_op(
         &dev(signer).identity,
         ACCOUNT,
         DeviceOp::Revoke {
             device: dev(target).id,
+            honored,
         },
         at(signer, wall_ms),
     )
@@ -133,11 +147,12 @@ fn is_malformed(result: Result<(), CoreError>) -> bool {
 /// [0]  S adds S            stranger, self-signed: valid signature, never authorized
 /// [1]  G adds G            genesis
 /// [2]  G adds B
-/// [3]  B adds C            B is authorized here
-/// [4]  G revokes B
-/// [5]  C adds D            B's revocation does not cascade to C
-/// [6]  B adds F            ignored: B is revoked
-/// [7]  B revokes C         ignored: B is revoked
+/// [3]  B adds C            B is authorized here; the revoker knew about this op
+/// [3]  B adds F            same hlc, but the revoker did not know about this one
+/// [4]  G revokes B         honors "B adds C" only
+/// [5]  C adds D            C was added by an op that was honored: it stays
+/// [6]  B adds F            ignored: B is revoked and the op is not honored
+/// [7]  B revokes C         ignored: same
 /// [8]  G adds B            ignored: a revoked device cannot come back
 /// [9]  G adds E, G revokes E   same hlc
 /// [10] X adds F            X is unknown: pending for ever
@@ -147,12 +162,15 @@ fn is_malformed(result: Result<(), CoreError>) -> bool {
 fn scenario() -> &'static Vec<SignedDeviceOp> {
     static OPS: OnceLock<Vec<SignedDeviceOp>> = OnceLock::new();
     OPS.get_or_init(|| {
+        let b_adds_c = add(B, C, "c", 3);
+        let revoke_b = revoke_honoring(G, B, 4, &[&b_adds_c]);
         vec![
             add(S, S, "stranger", 0),
             add(G, G, "genesis", 1),
             add(G, B, "b", 2),
-            add(B, C, "c", 3),
-            revoke(G, B, 4),
+            b_adds_c,
+            add(B, F, "f, unknown to the revoker", 3),
+            revoke_b,
             add(C, D, "d", 5),
             add(B, F, "f", 6),
             revoke(B, C, 7),
@@ -368,15 +386,16 @@ fn revoke_before_add_blocks_the_add() {
 fn ops_signed_by_revoked_device_after_revocation_ignored() {
     let (mut list, _) = genesis();
     list.insert(add(G, B, "b", 2)).unwrap();
-    list.insert(add(B, C, "c, before the revocation", 3))
-        .unwrap();
-    list.insert(revoke(G, B, 4)).unwrap();
+    let before = add(B, C, "c, before the revocation", 3);
+    list.insert(before.clone()).unwrap();
+    // The revoker knew about the first op only, and says so.
+    list.insert(revoke_honoring(G, B, 4, &[&before])).unwrap();
     list.insert(add(B, D, "d, after the revocation", 5))
         .unwrap();
     list.insert(revoke(B, G, 6)).unwrap();
 
-    assert!(list.is_authorized(&dev(C).id), "B was authorized at hlc 3");
-    assert!(!list.is_authorized(&dev(D).id), "B was revoked at hlc 5");
+    assert!(list.is_authorized(&dev(C).id), "honored by the revocation");
+    assert!(!list.is_authorized(&dev(D).id), "B is revoked, not honored");
     assert!(
         list.is_authorized(&dev(G).id),
         "a revoked device cannot revoke"
@@ -385,20 +404,134 @@ fn ops_signed_by_revoked_device_after_revocation_ignored() {
 }
 
 #[test]
-fn revoking_a_device_does_not_revoke_the_devices_it_added() {
-    // The semantics are "authorized at the time": C stays until it is revoked
-    // itself. (The user must revoke C too if B was compromised.)
+fn backdated_op_by_revoked_device_is_ignored() {
+    // B signs an Add of C *after* G revoked it, but stamps it with an hlc from
+    // before the revocation. The revoker did not know it, so it does not count,
+    // whatever the hlc says.
+    let ops = [
+        genesis().1,
+        add(G, B, "b", 2),
+        revoke(G, B, 4),
+        add(B, C, "c, backdated", 3),
+    ];
+    for order in permutations(&ops) {
+        let list = build(&order);
+        assert_eq!(authorized(&list), ids(&[G]), "order: {order:?}");
+    }
+}
+
+#[test]
+fn honored_ops_of_revoked_device_survive() {
+    // B's ops the revoker lists keep counting, wherever their hlc falls, and what
+    // they added can act. The one it does not list is dropped.
+    let b_adds_c = add(B, C, "c", 3);
+    let b_adds_e = add(B, E, "e, after the revocation", 6);
+    let b_adds_f = add(B, F, "f, unknown to the revoker", 3);
+    let ops = [
+        genesis().1,
+        add(G, B, "b", 2),
+        b_adds_c.clone(),
+        revoke_honoring(G, B, 5, &[&b_adds_c, &b_adds_e]),
+        add(C, D, "d", 7),
+    ];
+    for order in permutations(&ops) {
+        let mut list = build(&order);
+        // `b_adds_e` and `b_adds_f` come last: they are not part of the shuffle.
+        list.insert(b_adds_e.clone()).unwrap();
+        list.insert(b_adds_f.clone()).unwrap();
+        assert_eq!(authorized(&list), ids(&[G, C, D, E]), "order: {order:?}");
+    }
+}
+
+#[test]
+fn unlisted_add_by_revoked_device_is_dropped() {
+    // B added C, C added D, and the revoker knew none of it: C is dropped, and D
+    // with it, since C's op is not counted any more.
+    let ops = [
+        genesis().1,
+        add(G, B, "b", 2),
+        add(B, C, "c", 3),
+        add(C, D, "d", 4),
+        revoke(G, B, 5),
+    ];
+    for order in permutations(&ops) {
+        let list = build(&order);
+        assert_eq!(authorized(&list), ids(&[G]), "order: {order:?}");
+    }
+
+    // The same, with C added by an op the revoker did list: C and D stay.
+    let b_adds_c = add(B, C, "c", 3);
+    let ops = [
+        genesis().1,
+        add(G, B, "b", 2),
+        b_adds_c.clone(),
+        add(C, D, "d", 4),
+        revoke_honoring(G, B, 5, &[&b_adds_c]),
+    ];
+    for order in permutations(&ops) {
+        let list = build(&order);
+        assert_eq!(authorized(&list), ids(&[G, C, D]), "order: {order:?}");
+    }
+}
+
+#[test]
+fn sign_revoke_honors_the_ops_in_the_list() {
     let (mut list, _) = genesis();
     list.insert(add(G, B, "b", 2)).unwrap();
-    list.insert(add(B, C, "c", 3)).unwrap();
-    list.insert(revoke(G, B, 4)).unwrap();
-    assert_eq!(authorized(&list), ids(&[G, C]));
+    let b_adds_c = add(B, C, "c", 3);
+    let b_adds_d = add(B, D, "d", 4);
+    let g_adds_e = add(G, E, "e", 3);
+    for op in [&b_adds_c, &b_adds_d, &g_adds_e] {
+        list.insert(op.clone()).unwrap();
+    }
+
+    let revocation = list.sign_revoke(&dev(G).identity, dev(B).id, at(G, 5));
+    assert_eq!(revocation.signer, dev(G).id);
+    assert_eq!(revocation.account_id, ACCOUNT);
+    let mut expected = vec![b_adds_c.digest(), b_adds_d.digest()];
+    expected.sort_unstable();
+    assert_eq!(
+        revocation.op,
+        DeviceOp::Revoke {
+            device: dev(B).id,
+            honored: expected,
+        }
+    );
+
+    list.insert(revocation).unwrap();
+    assert_eq!(authorized(&list), ids(&[G, C, D, E]));
+
+    // An op of B that this list had not seen is not honored.
+    list.insert(add(B, F, "f", 3)).unwrap();
+    assert_eq!(authorized(&list), ids(&[G, C, D, E]));
+}
+
+#[test]
+fn stolen_device_cannot_wipe_the_list_with_a_backdated_revoke() {
+    // R is stolen. After G revoked it, the thief makes an Add of M signed by R
+    // and a Revoke of G signed by M that honors nothing of G's, both backdated to
+    // before G's revocation. If M's revocation counted, it would drop everything
+    // G ever did (the genesis included), and with it the authority of M itself:
+    // it is void. G's own revocation of R stands.
+    let ops = [
+        genesis().1,
+        add(G, B, "r", 2),
+        add(B, C, "m", 3),
+        revoke(C, G, 4),
+        revoke(G, B, 5),
+    ];
+    for order in permutations(&ops) {
+        let list = build(&order);
+        assert_eq!(authorized(&list), ids(&[G]), "order: {order:?}");
+    }
 }
 
 #[test]
 fn mutual_revocation_is_deterministic() {
     // G revokes B at 3, B revokes G at 4 > 3: only B ends up revoked.
-    let setup = [genesis().1, add(G, B, "b", 2)];
+    let genesis_op = genesis().1;
+    let g_adds_b = add(G, B, "b", 2);
+    let setup = [genesis_op.clone(), g_adds_b.clone()];
     let ops: Vec<_> = setup
         .iter()
         .cloned()
@@ -409,11 +542,15 @@ fn mutual_revocation_is_deterministic() {
         assert_eq!(authorized(&list), ids(&[G]), "order: {order:?}");
     }
 
-    // The other way round: B revokes G at 3, G revokes B at 4: only G is revoked.
+    // The other way round: B revokes G at 3 (honoring what G did), G revokes B
+    // at 4: only G is revoked.
     let ops: Vec<_> = setup
         .iter()
         .cloned()
-        .chain([revoke(B, G, 3), revoke(G, B, 4)])
+        .chain([
+            revoke_honoring(B, G, 3, &[&genesis_op, &g_adds_b]),
+            revoke(G, B, 4),
+        ])
         .collect();
     for order in permutations(&ops) {
         let list = build(&order);
@@ -422,15 +559,59 @@ fn mutual_revocation_is_deterministic() {
 }
 
 #[test]
-fn same_hlc_ties_are_broken_by_the_signed_message_bytes() {
-    // The same device, the same hlc: `Add E` and `Revoke G`. The signed message
-    // of an Add sorts before that of a Revoke (`{"Add"` < `{"Revoke"`), so the
-    // Add is replayed first (G is still authorized) and the Revoke then removes
-    // G. The other order would have left E out.
-    let ops = [genesis().1, add(G, E, "e", 5), revoke(G, G, 5)];
+fn a_revoke_that_drops_its_own_authority_is_void() {
+    // B revokes G at 3 but honors nothing of G's: that would drop the genesis
+    // and the Add of B, and with them B's right to revoke. It is void, as if it
+    // were not there, and G's revocation of B counts.
+    let ops = [
+        genesis().1,
+        add(G, B, "b", 2),
+        revoke(B, G, 3),
+        revoke(G, B, 4),
+    ];
     for order in permutations(&ops) {
         let list = build(&order);
-        assert_eq!(authorized(&list), ids(&[E]), "order: {order:?}");
+        assert_eq!(authorized(&list), ids(&[G]), "order: {order:?}");
+    }
+}
+
+#[test]
+fn same_hlc_ties_are_broken_by_the_signed_message_bytes() {
+    // Two revocations of B by the same device with the same hlc, honoring
+    // different ops of B: the first in replay order, that is the one whose signed
+    // message sorts first, is the one that counts.
+    let b_adds_c = add(B, C, "c", 3);
+    let b_adds_d = add(B, D, "d", 3);
+    let revoke_c = revoke_honoring(G, B, 5, &[&b_adds_c]);
+    let revoke_d = revoke_honoring(G, B, 5, &[&b_adds_d]);
+    assert_eq!(revoke_c.hlc, revoke_d.hlc);
+
+    // The signed message, as the module documents it.
+    let message = |op: &SignedDeviceOp| {
+        let json = serde_json::to_vec(&(op.account_id, &op.op, &op.hlc, &op.signer)).unwrap();
+        [b"sanctum/v2/devop".as_slice(), &json].concat()
+    };
+    let expected = if message(&revoke_c) < message(&revoke_d) {
+        ids(&[G, C])
+    } else {
+        ids(&[G, D])
+    };
+
+    let ops = [
+        genesis().1,
+        add(G, B, "b", 2),
+        b_adds_c,
+        b_adds_d,
+        revoke_c,
+        revoke_d,
+    ];
+    // 720 orders are too many for six signatures each: rotations and reversals.
+    for shift in 0..ops.len() {
+        let mut order = ops.to_vec();
+        order.rotate_left(shift);
+        assert_eq!(authorized(&build(&order)), expected, "shift {shift}");
+        order.reverse();
+        assert_eq!(authorized(&build(&order)), expected, "reversed {shift}");
     }
 }
 
@@ -477,7 +658,17 @@ fn bad_signature_rejected() {
     });
     let later = tampered(&good, |op| op.hlc.wall_ms += 1);
     let retargeted = tampered(&good, |op| {
-        op.op = DeviceOp::Revoke { device: dev(B).id };
+        op.op = DeviceOp::Revoke {
+            device: dev(B).id,
+            honored: vec![],
+        };
+    });
+    // The honored list is signed too.
+    let more_honored = tampered(&revoke(G, B, 3), |op| {
+        op.op = DeviceOp::Revoke {
+            device: dev(B).id,
+            honored: vec![[7; 32]],
+        };
     });
     // Both halves are required: one valid half does not make a signature.
     let classical_only = tampered(&good, |op| op.sig.mldsa65 = other.sig.mldsa65.clone());
@@ -487,12 +678,16 @@ fn bad_signature_rejected() {
         op.sig.mldsa65.clear();
     });
     // Signed by B but presented as G's.
-    let wrong_signer = tampered(&add(B, C, "c", 3), |op| op.signer = dev(G).id);
+    let wrong_signer = tampered(&add(B, C, "c", 3), |op| {
+        op.signer = dev(G).id;
+        op.hlc.device = dev(G).id;
+    });
 
     for (label, bad) in [
         ("renamed", renamed),
         ("later", later),
         ("retargeted", retargeted),
+        ("more honored", more_honored),
         ("classical only", classical_only),
         ("post-quantum only", post_quantum_only),
         ("empty", empty),
@@ -576,6 +771,92 @@ fn malformed_ops_are_refused_even_from_unknown_signers() {
     let (mut list, _) = genesis();
     assert!(is_malformed(list.insert(add(X, F, &"x".repeat(65), 2))));
     assert!(list.pending().is_empty());
+}
+
+#[test]
+fn hlc_device_must_be_the_signer() {
+    let (mut list, _) = genesis();
+    let sign_with_hlc_of = |signer: usize, hlc_of: usize| {
+        sign_op(
+            &dev(signer).identity,
+            ACCOUNT,
+            DeviceOp::Add {
+                device: dev(B).public.clone(),
+                name: "b".into(),
+            },
+            at(hlc_of, 2),
+        )
+    };
+    // A good signature over an op whose hlc says that another device made it
+    // (a known signer, and an unknown one, which would otherwise wait).
+    let by_g = sign_with_hlc_of(G, B);
+    let by_x = sign_with_hlc_of(X, G);
+    assert!(is_malformed(list.insert(by_g.clone())));
+    assert!(is_malformed(list.insert(by_x.clone())));
+    assert_eq!(list.ops().len(), 1);
+    assert!(list.pending().is_empty());
+    assert!(!list.is_authorized(&dev(B).id));
+
+    // `from_ops` drops them like any other bad op.
+    let list = DeviceList::from_ops(ACCOUNT, dev(G).id, vec![by_x, by_g, genesis().1]);
+    assert_eq!(list.ops().len(), 1);
+    assert!(list.pending().is_empty());
+    assert_eq!(authorized(&list), ids(&[G]));
+}
+
+/// An op from the unknown device X with a garbage signature: well-formed, so
+/// it waits as pending.
+fn junk(wall_ms: u64) -> SignedDeviceOp {
+    SignedDeviceOp {
+        account_id: ACCOUNT,
+        op: DeviceOp::Revoke {
+            device: dev(F).id,
+            honored: vec![],
+        },
+        hlc: at(X, wall_ms),
+        signer: dev(X).id,
+        sig: HybridSignature {
+            ed25519: vec![0; 64],
+            mldsa65: vec![0; 3309],
+        },
+    }
+}
+
+#[test]
+fn pending_is_capped_and_keeps_the_smallest_ops() {
+    assert_eq!(MAX_PENDING_OPS, 256);
+    let total = MAX_PENDING_OPS as u64 + 44;
+    let kept: Vec<_> = (1..=MAX_PENDING_OPS as u64).map(junk).collect();
+
+    // Whatever the order of arrival, the smallest ones by (hlc, bytes) are kept.
+    let (mut ascending, _) = genesis();
+    for wall_ms in 1..=total {
+        ascending.insert(junk(wall_ms)).unwrap();
+    }
+    let (mut descending, _) = genesis();
+    for wall_ms in (1..=total).rev() {
+        descending.insert(junk(wall_ms)).unwrap();
+    }
+    let from_ops = DeviceList::from_ops(ACCOUNT, dev(G).id, (1..=total).rev().map(junk).collect());
+    assert_eq!(ascending.pending(), kept);
+    assert_eq!(descending.pending(), kept);
+    assert_eq!(from_ops.pending(), kept);
+
+    // Re-sending one that was dropped changes nothing (it is the largest), and
+    // one that is smaller than the largest kept pushes that one out.
+    ascending.insert(junk(total)).unwrap();
+    assert_eq!(ascending.pending(), kept);
+    let mut smaller = junk(1);
+    smaller.hlc.counter = 1;
+    ascending.insert(smaller.clone()).unwrap();
+    assert_eq!(ascending.pending().len(), MAX_PENDING_OPS);
+    assert!(ascending.pending().contains(&smaller));
+    assert!(!ascending.pending().contains(&junk(MAX_PENDING_OPS as u64)));
+
+    // They are judged, and dropped, once their signer is known.
+    descending.insert(add(X, X, "x", 0)).unwrap();
+    assert!(descending.pending().is_empty());
+    assert_eq!(descending.ops().len(), 2);
 }
 
 #[test]
@@ -694,8 +975,65 @@ fn signed_ops_survive_json_and_still_verify() {
     assert_eq!(authorized(&list), ids(&[G, C, D]));
 }
 
+/// A pool of 30-odd ops over five devices, made by a fixed pseudo-random
+/// generator: G adds the others, then anybody adds or revokes anybody at random
+/// times (so most ops are backdated, ignored, or from revoked devices), with
+/// random subsets of the target's earlier ops honored.
+fn pool() -> &'static Vec<SignedDeviceOp> {
+    static POOL: OnceLock<Vec<SignedDeviceOp>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut ops = vec![add(G, G, "genesis", 1)];
+        for (wall_ms, target) in (2..).zip([B, C, D, E]) {
+            ops.push(add(G, target, "member", wall_ms));
+        }
+        for _ in 0..28 {
+            let wall_ms = 2 + next(30);
+            let signer = next(5) as usize;
+            let target = next(5) as usize;
+            let op = if next(3) == 0 {
+                let honored: Vec<&SignedDeviceOp> = ops
+                    .iter()
+                    .filter(|op| op.signer == dev(target).id && next(2) == 0)
+                    .collect();
+                revoke_honoring(signer, target, wall_ms, &honored)
+            } else {
+                add(signer, target, "member", wall_ms)
+            };
+            ops.push(op);
+        }
+        ops
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Any part of the pool, in any order: the list is the one of the ops sorted
+    /// by hlc, whatever the history of revocations looks like.
+    #[test]
+    fn random_logs_converge(
+        shuffled in prop::sample::subsequence(pool().clone(), 0..=pool().len()).prop_shuffle()
+    ) {
+        let mut sorted = shuffled.clone();
+        sorted.sort_by_key(|op| op.hlc);
+        let reference = build(&sorted);
+
+        let list = build(&shuffled);
+        prop_assert_eq!(list.ops(), reference.ops());
+        prop_assert_eq!(list.pending(), reference.pending());
+        prop_assert_eq!(list.active(), reference.active());
+
+        let rebuilt = DeviceList::from_ops(ACCOUNT, dev(G).id, shuffled);
+        prop_assert_eq!(rebuilt.ops(), reference.ops());
+        prop_assert_eq!(rebuilt.active(), reference.active());
+    }
 
     /// The result depends on the set of ops, not on the order they arrive in.
     #[test]
