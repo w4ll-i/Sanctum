@@ -147,19 +147,21 @@
 //! the list; whether the signer is a root of the chain (one fingerprint
 //! lookup: [`CoreError::Unauthorized`], and nothing else is looked at); an
 //! exact copy of a stored operation (a byte comparison: it is accepted again
-//! without any crypto, so a relay that replays costs nothing); the signature;
-//! the format; then what depends on the stored operations (a duplicate signed
-//! again, a cycle, the room left). An operation whose signer is not (yet)
-//! in the chain is not stored: an operation of a new root can arrive before
-//! the `RotateRoot` that introduces it, and the sync layer delivers it again
-//! once the `RotateRoot` is stored. [`DeviceList::from_ops`] does that itself,
+//! without any crypto, so a relay that replays costs no signature check); the
+//! signature; the format; then what depends on the stored operations (a
+//! duplicate signed again, a cycle, the room left). An operation whose signer
+//! is not (yet) in the chain is not stored: an operation of a new root can
+//! arrive before the `RotateRoot` that introduces it, and the sync layer
+//! delivers it again once the `RotateRoot` is stored.
+//! [`DeviceList::from_ops`] does that itself,
 //! and with the same economy: it applies a batch until nothing more can be
 //! applied, and looks at an operation only once its signer has entered the
 //! chain, so the order of the batch does not matter. A stranger's operation
 //! (one whose signer never enters the chain, whatever it claims to rotate to)
 //! costs one fingerprint of its signer: it is never serialized, sorted or
 //! checked. An operation whose signer enters the chain is serialized once (its
-//! place in the log), sorted with the others of the chain, and checked once.
+//! place in the log), sorted with the others of the chain, and checked at most
+//! once.
 //!
 //! # Bounds
 //!
@@ -606,8 +608,10 @@ impl DeviceList {
 
         // What can be told without checking anything: the account, the list,
         // and the fingerprint of the signer. The arrival only tells twins
-        // apart, and only while they are looked at: it never decides what is
-        // kept.
+        // apart (the same operation signed twice), and only while they are
+        // looked at. It never changes what the list says, but it can pick
+        // which of two valid signatures is the one that is stored: the
+        // content of the twins is identical, their signature bytes may not be.
         let mut by_signer: BTreeMap<[u8; 32], Vec<(usize, SignedDeviceOp)>> = BTreeMap::new();
         for (arrival, op) in ops.into_iter().enumerate() {
             if list.belongs(&op).is_ok() {

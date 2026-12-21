@@ -8,6 +8,7 @@ mod encoding;
 pub mod error;
 pub mod identity;
 pub mod kdf;
+pub mod pairing;
 pub mod secret;
 pub mod sync;
 pub mod vault;

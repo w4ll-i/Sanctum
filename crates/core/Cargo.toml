@@ -17,7 +17,8 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 ed25519-dalek = "3.0.0"
 getrandom = "0.4.4"
 hkdf = "0.13.0"
-# Not used directly: enables wiping of the HMAC/SHA-2 internal state (which holds the HKDF PRK).
+# Used directly by `pairing` (the MAC of a join request); its `zeroize` feature also wipes the
+# HMAC/SHA-2 internal state, which holds the HKDF PRK.
 hmac = { version = "0.13.0", features = ["zeroize"] }
 # Not used directly: `ml_kem::SharedKey` is a hybrid-array `Array`, and `Zeroizing<SharedKey>` needs
 # its `zeroize` feature. ml-kem's own `zeroize` feature already enables it transitively (through
