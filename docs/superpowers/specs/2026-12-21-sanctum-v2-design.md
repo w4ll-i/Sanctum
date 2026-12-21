@@ -126,13 +126,23 @@ directement avec le même protocole. Un compte peut combiner les deux (serveur +
   **Ed25519 + ML-DSA-65** (signature). Une signature n'est valide que si les deux le sont.
 - Le compte tient une **liste signée des appareils autorisés**, synchronisée comme un élément. Retirer un appareil
   = le retirer de la liste ; on fait tourner `account_key` et on re-chiffre les clés d'éléments.
-- **Modèle de confiance** *(choix du concepteur)* : la racine de confiance est le mot de passe maître. Tout appareil
-  déverrouillé peut ajouter ou révoquer un appareil ; il n'y a pas d'appareil « principal ».
-  - Les révocations forment un ensemble qui ne fait que grandir : à la fusion, une révocation l'emporte toujours,
-    y compris quand deux appareils hors-ligne se révoquent mutuellement (l'utilisateur ré-appaire celui qu'il garde).
+- **Modèle de confiance** *(choix du concepteur, révisé le 2026-12-21 après revue de sécurité)* : la racine de
+  confiance est le mot de passe maître. La liste des appareils n'est modifiable que par une **identité racine**
+  dérivée du mot de passe maître (`hkdf(master_key, "sanctum/v2/devlist-root")`). Tout appareil déverrouillé peut
+  ajouter ou révoquer un appareil, mais en **ressaisissant le mot de passe maître** ; il n'y a pas d'appareil
+  « principal ».
+  - Pourquoi : si les appareils signaient eux-mêmes ajouts et révocations, un appareil volé pourrait antidater ses
+    opérations et garder (ou prendre) le contrôle. Avec la racine, un appareil volé sans le mot de passe ne peut
+    rien changer, et un relais malveillant ne peut que retenir des opérations.
+  - Les horodatages ne décident rien de l'autorité. La révocation est définitive (un identifiant révoqué ne revient
+    jamais).
+  - Changer le mot de passe maître fait tourner la racine (`RotateRoot`, signée par l'ancienne racine, avec un
+    instantané des membres) : les opérations de l'ancienne racine sont ensuite ignorées. Deux rotations
+    concurrentes depuis la même racine marquent la liste comme compromise (échec fermé) : il faut une nouvelle genèse.
   - Un appareil révoqué ne reçoit plus la nouvelle `account_key`, et ses modifications postérieures sont refusées.
   - Le mot de passe maître permet de récupérer la `account_key` chiffrée sur le serveur. Pour un appareil perdu ou
     volé, la révocation propose donc aussi de **changer le mot de passe maître**, et l'interface explique pourquoi.
+  - Après une récupération par code de secours (mot de passe oublié), on repart d'une nouvelle liste d'appareils.
 - **Sessions navigateur** *(choix du concepteur)* : l'appli web/PWA n'est pas un appareil appairé. Elle se connecte
   avec mot de passe maître + TOTP, reçoit une session courte, listée et révocable dans les réglages.
   L'extension, elle, est un appareil appairé (QR affiché par l'appli de bureau ou l'appli web).

@@ -329,40 +329,26 @@ tests/vectors/core-vectors.json vecteurs générés par le natif, vérifiés par
 
 ### Task 9: Liste signée des appareils (`devices.rs`)
 
-**Files:** Create `crates/core/src/devices.rs` · Test `crates/core/tests/devices.rs`
+**Files:** Create `crates/core/src/devices.rs` · Modify `crates/core/src/{kdf,account}.rs` · Test `crates/core/tests/devices.rs`
+
+> **Révisé le 2026-12-21** après revue de sécurité : la première version (opérations signées par les appareils,
+> ordonnées par `hlc`) laissait un appareil volé antidater ses opérations. L'autorité est désormais une identité
+> racine dérivée du mot de passe maître. Spécification détaillée :
+> `.superpowers/sdd/2026-12-21-etape1-coeur-rust/task-9-redesign.md` (reprise ci-dessous en résumé).
 
 **Interfaces:**
-- Consumes: `DeviceIdentity`, `DevicePublic`, `HybridSignature`, `Hlc`
+- Consumes: `DeviceIdentity`, `DevicePublic`, `HybridSignature`, `Hlc`, `AccountBundle`, `hkdf32`
 - Produces:
-  - `#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)] pub enum DeviceOp { Add { device: DevicePublic, name: String }, Revoke { device: DeviceId } }`
-  - `#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)] pub struct SignedDeviceOp { pub account_id: Uuid, pub op: DeviceOp, pub hlc: Hlc, pub signer: DeviceId, pub sig: HybridSignature }`
-  - `pub fn sign_op(identity: &DeviceIdentity, account_id: Uuid, op: DeviceOp, hlc: Hlc) -> SignedDeviceOp`
-  - `pub struct DeviceList` :
-    - `genesis(identity, account_id, name, hlc) -> (DeviceList, SignedDeviceOp)` : un `Add` auto-signé ;
-      la genèse est fixée à la création.
-    - `from_ops(account_id, genesis: DeviceId, ops: Vec<SignedDeviceOp>) -> DeviceList`
-    - `insert(&mut self, op: SignedDeviceOp) -> Result<(), CoreError>` : vérifie la signature, le format et le
-      `account_id`, puis stocke.
-    - `is_authorized(&self, id: &DeviceId) -> bool`, `active(&self) -> Vec<(DevicePublic, String)>`,
-      `ops(&self) -> &[SignedDeviceOp]`
-  - Sémantique : les opérations valides sont rejouées par `hlc` croissant à partir de la genèse. Une opération
-    compte seulement si son signataire est ajouté et non révoqué à ce moment-là. La révocation est définitive :
-    un `Add` ultérieur du même `DeviceId` est ignoré (il faut une nouvelle identité). Le résultat ne dépend
-    que de l'ensemble des opérations.
+  - `account::devlist_root(password: &str, bundle: &AccountBundle) -> Result<DeviceIdentity, CoreError>`
+  - `pub enum DeviceOp { Add { device, name }, Revoke { device: DeviceId }, RotateRoot { new_root, members, revoked } }`
+  - `pub struct SignedDeviceOp { account_id, op, hlc, signer: DevicePublic /* racine */, sig }`
+  - `pub fn sign_op(root: &DeviceIdentity, account_id, op, hlc) -> SignedDeviceOp`
+  - `DeviceList::{new(account_id, root), genesis(root, account_id, first_device, name, hlc), from_ops, insert, add,
+    revoke, rotate_root, is_authorized, active, ops, status, current_root}` ; `ListStatus::{Ok, Compromised}`.
+  - Sémantique : seule la chaîne de racines (racine épinglée → `RotateRoot`) a autorité ; `hlc` ne décide rien ;
+    révocation définitive ; fourche de racine → `Compromised` ; plafond `MAX_DEVICE_OPS = 4096` en échec fermé.
 
-- [ ] **Step 1: Tests qui échouent :**
-  - `genesis_device_authorized`.
-  - `added_device_authorized` / `op_from_unknown_signer_ignored`.
-  - `revoked_device_unauthorized_and_cannot_readd`.
-  - `ops_signed_by_revoked_device_after_revocation_ignored`.
-  - `mutual_revocation_is_deterministic` : A révoque B en h1, B révoque A en h2 > h1 → seul B est révoqué, quel que
-    soit l'ordre d'insertion.
-  - `wrong_account_id_rejected` / `bad_signature_rejected`.
-  - proptest `insertion_order_irrelevant`.
-- [ ] **Step 2:** FAIL.
-- [ ] **Step 3:** Implémenter. Message signé = JSON canonique de `(account_id, op, hlc, signer)`.
-- [ ] **Step 4:** PASS.
-- [ ] **Step 5:** Commit `feat(core): signed device list with permanent revocation`.
+- [x] Implémenté (voir le registre SDD pour les commits).
 
 ### Task 10: Appairage par QR code (`pairing.rs`)
 
@@ -382,18 +368,18 @@ tests/vectors/core-vectors.json vecteurs générés par le natif, vérifiés par
   - Inviteur : `pub fn create_offer(id: &DeviceIdentity, addr: &str, account_id: Uuid, now_ms: u64) -> (PairingOffer, InviterState)` ;
     `InviterState::on_join(self, req: &JoinRequest, now_ms: u64) -> Result<(PairingChallenge, InviterAwaitingConfirm), CoreError>` ;
     `InviterAwaitingConfirm::sas(&self) -> String` (6 chiffres) ;
-    `InviterAwaitingConfirm::confirm(self, inviter: &DeviceIdentity, acc: &UnlockedAccount, bundle: &AccountBundle, devices: &DeviceList, clock: &mut HlcClock, now_ms: u64) -> (Welcome, SignedDeviceOp)`
+    `InviterAwaitingConfirm::confirm(self, root: &DeviceIdentity /* devlist_root, mot de passe ressaisi */, acc: &UnlockedAccount, bundle: &AccountBundle, devices: &mut DeviceList, clock: &mut HlcClock, now_ms: u64) -> Result<Welcome, CoreError>` (signe l'`Add` de l'arrivant avec la racine et l'insère)
   - Arrivant : `pub fn join(id: &DeviceIdentity, name: &str, offer: &PairingOffer, now_ms: u64) -> Result<(JoinRequest, JoinerState), CoreError>` ;
     `JoinerState::on_challenge(self, ch: &PairingChallenge) -> Result<JoinerAwaitingWelcome, CoreError>` ;
     `JoinerAwaitingWelcome::sas(&self) -> String` ;
     `JoinerAwaitingWelcome::on_welcome(self, w: &Welcome) -> Result<JoinedAccount, CoreError>`
-  - `pub struct JoinedAccount { pub bundle: AccountBundle, pub account_key: SecretKey32, pub device_ops: Vec<SignedDeviceOp> }`
+  - `pub struct JoinedAccount { pub bundle: AccountBundle, pub account_key: SecretKey32, pub devlist_root: DevicePublic, pub device_ops: Vec<SignedDeviceOp> }` (la racine épinglée voyage dans le `Welcome` authentifié)
   - Détails :
     - `transcript = SHA-256(offer || joiner_public || inviter_public)` ;
       `mac = HMAC-SHA-256(token, b"sanctum/v2/pair/join" || joiner_public)`.
     - Clé de session `k = hybrid_encapsulate(joiner, context = transcript)`.
     - `sas = u32 de hkdf32(k, b"sanctum/v2/pair/sas") mod 1_000_000`, sur 6 chiffres avec les zéros en tête.
-    - `Welcome.sealed = seal(hkdf32(k, b"sanctum/v2/pair/welcome"), JSON(bundle, account_key, device_ops + nouvel Add), aad = transcript)`.
+    - `Welcome.sealed = seal(hkdf32(k, b"sanctum/v2/pair/welcome"), JSON(bundle, account_key, devlist_root, device_ops avec le nouvel Add), aad = transcript)`.
 
 - [ ] **Step 1: Tests qui échouent :**
   - `full_pairing_happy_path` : les deux SAS sont égaux, l'arrivant obtient la même `account_key`, et la
