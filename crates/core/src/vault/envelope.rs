@@ -171,9 +171,11 @@ pub fn tombstone(
 ///   a live item with a missing or truncated key or blob.
 pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), CoreError> {
     if e.deleted {
-        // Authenticate first, so that a forged deletion (a live item whose flag was flipped, or a
-        // tombstone made without the key) is always reported as an authentication failure, and the
-        // structural checks below only ever look at authentic data.
+        // Authenticate first, so that a forged deletion of a well-formed record (a live item whose
+        // flag was flipped, or a tombstone made without the key) is always reported as an
+        // authentication failure, and the structural checks below only ever look at authentic data.
+        // A structurally broken blob (too short to be an envelope) gives `Malformed` before any
+        // authentication can be attempted.
         let content = open(&tombstone_key(account_key), &e.blob, &e.aad())?;
         if !content.is_empty() {
             return Err(CoreError::Malformed("tombstone carries content".into()));

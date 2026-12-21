@@ -15,7 +15,7 @@
 //! The wipe covers what these structs own. It cannot reach copies the caller
 //! makes (a cloned `String`, a UI text widget, ...).
 //!
-//! `Item::zeroize()` (and the `Zeroize` impl of every type here) wipes the
+//! `Item::zeroize()` (and the `Zeroize` impl of every type that holds a secret) wipes the
 //! secret fields explicitly, without dropping the value: the secrets inside
 //! [`ItemKind`], the notes, and every custom field and history entry (those
 //! two vectors are wiped element by element, then emptied).
