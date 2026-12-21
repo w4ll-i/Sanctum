@@ -63,13 +63,90 @@ fn floor_and_desktop_presets_have_the_documented_values() {
 }
 
 #[test]
-fn params_too_large_for_argon2_are_an_error_not_a_panic() {
-    // p above the Argon2 maximum (2^24 - 1) must be reported, never panic.
-    let absurd = KdfParams {
-        p: u32::MAX,
+fn rejects_params_above_ceiling() {
+    let too_much_memory = KdfParams {
+        m_kib: 1_048_577,
         ..KdfParams::MIN
     };
-    assert!(derive_master_key("pw", &SALT, &absurd).is_err());
+    let too_many_passes = KdfParams {
+        t: 11,
+        ..KdfParams::MIN
+    };
+    let too_many_lanes = KdfParams {
+        p: 17,
+        ..KdfParams::MIN
+    };
+    for params in [too_much_memory, too_many_passes, too_many_lanes] {
+        assert_eq!(params.validate().unwrap_err(), CoreError::WeakKdfParams);
+        // Rejected before anything is allocated, so this is fast.
+        assert_eq!(
+            derive_master_key("pw", &SALT, &params).unwrap_err(),
+            CoreError::WeakKdfParams
+        );
+    }
+}
+
+#[test]
+fn accepts_exact_floor_and_ceiling_bounds() {
+    // Validation only: no 1 GiB derivation is run here.
+    assert_eq!(
+        KdfParams::MAX,
+        KdfParams {
+            m_kib: 1_048_576,
+            t: 10,
+            p: 16
+        }
+    );
+    assert_eq!(KdfParams::MIN.validate(), Ok(()));
+    assert_eq!(KdfParams::DESKTOP.validate(), Ok(()));
+    assert_eq!(KdfParams::MAX.validate(), Ok(()));
+
+    // Each bound is inclusive, independently of the other two fields.
+    for params in [
+        KdfParams {
+            m_kib: 65536,
+            ..KdfParams::MAX
+        },
+        KdfParams {
+            m_kib: 1_048_576,
+            ..KdfParams::MIN
+        },
+        KdfParams {
+            t: 3,
+            ..KdfParams::MAX
+        },
+        KdfParams {
+            t: 10,
+            ..KdfParams::MIN
+        },
+        KdfParams {
+            p: 1,
+            ..KdfParams::MAX
+        },
+        KdfParams {
+            p: 16,
+            ..KdfParams::MIN
+        },
+    ] {
+        assert_eq!(params.validate(), Ok(()), "{params:?}");
+    }
+}
+
+#[test]
+fn absurd_params_are_rejected_not_a_panic() {
+    // Values far beyond what Argon2 itself supports (p > 2^24 - 1, 4 TiB of
+    // memory) must be reported as an error before any allocation, never panic
+    // or abort.
+    let absurd = KdfParams {
+        m_kib: u32::MAX,
+        t: u32::MAX,
+        p: u32::MAX,
+    };
+    assert_eq!(absurd.validate(), Err(CoreError::WeakKdfParams));
+    assert_eq!(
+        derive_master_key("pw", &SALT, &absurd).unwrap_err(),
+        CoreError::WeakKdfParams
+    );
 }
 
 #[test]
@@ -134,6 +211,22 @@ fn argon2id_known_answer() {
     assert_eq!(
         key.expose(),
         &hex32("6daa1e695b6ed30fa4cf8ff83f8d62f1c7d26cd7ce02ac7c3591d8e19406985f")
+    );
+}
+
+#[test]
+fn argon2id_known_answer_with_several_lanes() {
+    // Same independent source (OpenSSL), 4 lanes: checks that the working
+    // memory handed to Argon2 is sized correctly when p > 1.
+    let salt: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let params = KdfParams {
+        p: 4,
+        ..KdfParams::MIN
+    };
+    let key = derive_master_key("caf\u{e9} s\u{e9}same", &salt, &params).unwrap();
+    assert_eq!(
+        key.expose(),
+        &hex32("c20b4f0cf2dff87e9cf86575843c121201247b3e47efb2a1b5cae31c9ea46cca")
     );
 }
 
