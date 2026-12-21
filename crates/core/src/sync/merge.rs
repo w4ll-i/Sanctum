@@ -185,6 +185,11 @@ pub struct MergeReport {
 /// into the future for good. Editing that item again is still safe, since
 /// the next stamp is computed from its new current version in the same way.
 ///
+/// In that beyond-the-drift case the clock is *not* advanced, so a second call
+/// with the same clock could return the same stamp again. Apply or publish the
+/// stamped version (so that it becomes the item's current one) before stamping
+/// the same item again; otherwise two different records could share an `hlc`.
+///
 /// "Greater than `current`" holds everywhere except at the absolute maximum
 /// timestamp, where there is nothing above (see [`HlcClock`]).
 pub fn edit_hlc(clock: &mut HlcClock, current: Option<&Hlc>, now_ms: u64) -> Hlc {

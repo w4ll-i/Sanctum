@@ -254,6 +254,12 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
 /// Versions in an item's history stay sealed under the old key; handling them
 /// is up to the caller.
 ///
+/// Rotating an item that is *in conflict* clears its conflict flag: the rotated
+/// version follows `e` (`prev_hlc = Some(e.hlc)`), so the merge no longer sees
+/// concurrent edits, and the losing version stays in the history only. Callers
+/// must therefore surface and resolve conflicts *before* rotating, or the user
+/// is no longer told about them.
+///
 /// # Errors
 ///
 /// - [`CoreError::Decrypt`] if `old` does not unwrap the key, or the blob (or
