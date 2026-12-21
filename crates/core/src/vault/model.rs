@@ -14,6 +14,22 @@
 //!
 //! The wipe covers what these structs own. It cannot reach copies the caller
 //! makes (a cloned `String`, a UI text widget, ...).
+//!
+//! `Item::zeroize()` (and the `Zeroize` impl of every type here) wipes the
+//! secret fields explicitly, without dropping the value: the secrets inside
+//! [`ItemKind`], the notes, and every custom field and history entry (those
+//! two vectors are wiped element by element, then emptied).
+//!
+//! # Limit: best effort
+//!
+//! Serialization to and from JSON goes through serde and `serde_json`, which
+//! this crate does not control. While an item is being deserialized they can
+//! leave short-lived heap copies that nobody wipes: `serde_json` keeps a
+//! scratch buffer for strings that contain escape sequences, and serde buffers
+//! the fields of an internally tagged enum such as [`ItemKind`] in a generic
+//! tree before building the struct. Those copies are freed, not zeroed. What
+//! this crate does guarantee is that the buffers it owns (the plaintext JSON,
+//! the base64 text of binary fields, the finished structs) are wiped.
 
 use core::fmt;
 
@@ -50,9 +66,7 @@ fn redact_opt<T>(value: &Option<T>) -> Option<Redacted> {
 pub struct Item {
     #[zeroize(skip)]
     pub id: Uuid,
-    /// The kind of item and its kind-specific data. The secrets inside wipe
-    /// themselves when dropped.
-    #[zeroize(skip)]
+    /// The kind of item and its kind-specific data.
     pub kind: ItemKind,
     #[zeroize(skip)]
     pub name: String,
@@ -65,9 +79,7 @@ pub struct Item {
     pub icon: Option<Icon>,
     /// Free-form notes (secret).
     pub notes: String,
-    #[zeroize(skip)]
     pub custom_fields: Vec<CustomField>,
-    #[zeroize(skip)]
     pub password_history: Vec<PasswordHistoryEntry>,
     #[zeroize(skip)]
     pub created_ms: u64,
@@ -109,6 +121,22 @@ pub enum ItemKind {
     Folder(FolderData),
 }
 
+impl Zeroize for ItemKind {
+    /// Wipes the secret fields of the payload; the variant itself is kept.
+    fn zeroize(&mut self) {
+        match self {
+            ItemKind::Login(data) => data.zeroize(),
+            ItemKind::Passkey(data) => data.zeroize(),
+            ItemKind::Card(data) => data.zeroize(),
+            ItemKind::Identity(data) => data.zeroize(),
+            ItemKind::SecureNote | ItemKind::Folder(_) => {}
+        }
+    }
+}
+
+// Every payload that holds a secret wipes it when dropped, so dropping an `ItemKind` does too.
+impl ZeroizeOnDrop for ItemKind {}
+
 // ---------------------------------------------------------------------------
 // Kind-specific data
 // ---------------------------------------------------------------------------
@@ -140,6 +168,10 @@ impl fmt::Debug for LoginData {
 /// A WebAuthn passkey (discoverable credential).
 ///
 /// The byte fields are base64url strings in JSON.
+///
+/// `Clone` and `PartialEq` are derived on purpose although the private key is a
+/// secret: a clone wipes itself on drop like the original, and the (non
+/// constant-time) comparison is an accepted trade-off for a model type.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct PasskeyData {
     #[zeroize(skip)]
@@ -210,7 +242,10 @@ impl fmt::Debug for CardData {
 }
 
 /// Personal identity details (form-fill data).
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+///
+/// All of it is personal data: every field is wiped on drop and redacted in
+/// `Debug`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct IdentityData {
     pub title: String,
     pub first_name: String,
@@ -218,6 +253,19 @@ pub struct IdentityData {
     pub email: String,
     pub phone: String,
     pub address: String,
+}
+
+impl fmt::Debug for IdentityData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentityData")
+            .field("title", &Redacted)
+            .field("first_name", &Redacted)
+            .field("last_name", &Redacted)
+            .field("email", &Redacted)
+            .field("phone", &Redacted)
+            .field("address", &Redacted)
+            .finish()
+    }
 }
 
 /// A folder. Folders are items, so they synchronize like any other item.

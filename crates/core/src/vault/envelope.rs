@@ -164,18 +164,22 @@ pub fn tombstone(
 ///
 /// # Errors
 ///
-/// - [`CoreError::Decrypt`] if authentication fails.
-/// - [`CoreError::Malformed`] for a structural problem: a tombstone that
-///   carries a wrapped key or content, a live item with a missing or
-///   truncated key or blob.
+/// - [`CoreError::Decrypt`] if authentication fails (this includes a forged
+///   `deleted` flag on a live item).
+/// - [`CoreError::Malformed`] for a structural problem: an authentic tombstone
+///   that carries a wrapped key (that field is not authenticated) or content,
+///   a live item with a missing or truncated key or blob.
 pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), CoreError> {
     if e.deleted {
-        if !e.wrapped_item_key.is_empty() {
-            return Err(CoreError::Malformed("tombstone carries a key".into()));
-        }
+        // Authenticate first, so that a forged deletion (a live item whose flag was flipped, or a
+        // tombstone made without the key) is always reported as an authentication failure, and the
+        // structural checks below only ever look at authentic data.
         let content = open(&tombstone_key(account_key), &e.blob, &e.aad())?;
         if !content.is_empty() {
             return Err(CoreError::Malformed("tombstone carries content".into()));
+        }
+        if !e.wrapped_item_key.is_empty() {
+            return Err(CoreError::Malformed("tombstone carries a key".into()));
         }
     } else {
         let item_key = unwrap_item_key(account_key, e)?;
@@ -188,18 +192,18 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
 ///
 /// # Errors
 ///
-/// - [`CoreError::Malformed`] if `e` is a tombstone (there is nothing to
-///   decrypt), if the unwrapped item key is not 32 bytes, if the decrypted
-///   content is not a valid item, or if the item inside carries a different id
-///   than the envelope.
+/// - [`CoreError::Malformed`] if `e` is a *genuine* tombstone (there is nothing
+///   to decrypt: `Malformed("tombstone")`), if the unwrapped item key is not 32
+///   bytes, if the decrypted content is not a valid item, or if the item
+///   inside carries a different id than the envelope.
 /// - [`CoreError::Decrypt`] if authentication fails: wrong account key, or a
 ///   blob or key that was altered, moved to another item, or given another
-///   `hlc` or `prev_hlc`.
-///
-/// A live item that is passed off as deleted (or the reverse) is refused too:
-/// the first with `Malformed("tombstone")`, the second at authentication.
+///   `hlc`, `prev_hlc` or `deleted` flag. A tombstone is authenticated before
+///   it is reported as one, so a forged deletion is a `Decrypt` failure, never
+///   `Malformed("tombstone")`.
 pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item, CoreError> {
     if e.deleted {
+        verify_item(account_key, e)?;
         return Err(CoreError::Malformed("tombstone".into()));
     }
     let item_key = unwrap_item_key(account_key, e)?;
@@ -218,8 +222,9 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
 
 /// Re-wraps `e` from the account key `old` to `new` (account key rotation).
 ///
-/// - A live item: only `wrapped_item_key` changes; `blob`, `hlc` and the rest
-///   are untouched.
+/// - A live item: the blob is authenticated under its old item key first (so
+///   garbage is rejected here, not after the rotation), then only
+///   `wrapped_item_key` changes; `blob`, `hlc` and the rest are untouched.
 /// - A tombstone: it is checked under `old`, then sealed again under `new`
 ///   (same `id`, `hlc`, `prev_hlc`), so that it still verifies after the
 ///   rotation. A forged tombstone is refused rather than blessed with the new
@@ -227,10 +232,10 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
 ///
 /// # Errors
 ///
-/// - [`CoreError::Decrypt`] if `old` does not unwrap the key (or authenticate
-///   the tombstone).
+/// - [`CoreError::Decrypt`] if `old` does not unwrap the key, or the blob (or
+///   tombstone) does not authenticate.
 /// - [`CoreError::Malformed`] if the unwrapped key is not 32 bytes, or the
-///   tombstone is malformed.
+///   blob or tombstone is structurally invalid.
 pub fn rewrap_item_key(
     old: &SecretKey32,
     new: &SecretKey32,
@@ -241,6 +246,8 @@ pub fn rewrap_item_key(
         return Ok(tombstone(new, e.id, e.hlc, e.prev_hlc));
     }
     let item_key = unwrap_item_key(old, e)?;
+    // Same check as `verify_item` for a live item, reusing the key just unwrapped.
+    open(&item_key, &e.blob, &e.aad())?;
     Ok(EncryptedItem {
         id: e.id,
         hlc: e.hlc,

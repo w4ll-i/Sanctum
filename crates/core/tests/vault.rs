@@ -71,10 +71,10 @@ fn card_data() -> CardData {
 
 fn identity_data() -> IdentityData {
     IdentityData {
-        title: "Dr".into(),
-        first_name: "Alice".into(),
-        last_name: "Martin".into(),
-        email: "alice@example.org".into(),
+        title: "Docteure".into(),
+        first_name: "Aurelie".into(),
+        last_name: "Delacroix".into(),
+        email: "aurelie.delacroix@home.example".into(),
         phone: "+33 1 23 45 67 89".into(),
         address: "1 rue de la Paix, 75002 Paris".into(),
     }
@@ -552,6 +552,56 @@ fn tombstone_verifies_after_rewrap() {
 }
 
 #[test]
+fn rewrap_rejects_live_item_with_garbage_blob() {
+    let old = account_key();
+    let new = account_key();
+    let good = encrypt_item(&old, &login_item(1), hlc(5, 0, 1), Some(hlc(4, 0, 1))).unwrap();
+
+    // Authentic wrapped key, but the blob is junk, altered, replayed or moved.
+    let mut flipped = good.clone();
+    let last = flipped.blob.len() - 1;
+    flipped.blob[last] ^= 1;
+    let other = encrypt_item(&old, &login_item(2), hlc(5, 0, 1), None).unwrap();
+    for bad in [
+        // Well-formed header (version 2, XChaCha20-Poly1305), random-looking rest.
+        EncryptedItem {
+            blob: [vec![0x02, 0x01], vec![0xAA; 80]].concat(),
+            ..good.clone()
+        },
+        flipped,
+        EncryptedItem {
+            hlc: hlc(6, 0, 1),
+            ..good.clone()
+        },
+        EncryptedItem {
+            prev_hlc: None,
+            ..good.clone()
+        },
+        EncryptedItem {
+            blob: other.blob.clone(),
+            ..good.clone()
+        },
+    ] {
+        assert_eq!(
+            rewrap_item_key(&old, &new, &bad).unwrap_err(),
+            CoreError::Decrypt
+        );
+    }
+    // Structurally broken blobs are Malformed.
+    for blob in [Vec::new(), vec![0u8; 10], vec![0xAA; 100]] {
+        let bad = EncryptedItem {
+            blob,
+            ..good.clone()
+        };
+        assert!(matches!(
+            rewrap_item_key(&old, &new, &bad),
+            Err(CoreError::Malformed(_))
+        ));
+    }
+    assert!(rewrap_item_key(&old, &new, &good).is_ok());
+}
+
+#[test]
 fn rewrapping_a_forged_tombstone_fails() {
     let forged = tombstone(&account_key(), uuid(1), hlc(5, 0, 1), None);
     assert_eq!(
@@ -716,30 +766,45 @@ fn tampered_prev_hlc_fails_decrypt() {
 fn flipped_deleted_flag_fails() {
     let key = account_key();
 
-    // A live item declared deleted: refused, whether the server keeps or blanks its wrapped key.
+    // A live item declared deleted: a forged deletion, refused as such (not as a "tombstone"),
+    // whether the server keeps or blanks the wrapped key.
     let live = encrypt_item(&key, &login_item(1), hlc(5, 0, 1), None).unwrap();
     let as_deleted = EncryptedItem {
         deleted: true,
         ..live.clone()
     };
-    assert!(decrypt_item(&key, &as_deleted).is_err());
-    assert!(verify_item(&key, &as_deleted).is_err());
+    assert_eq!(
+        decrypt_item(&key, &as_deleted).unwrap_err(),
+        CoreError::Decrypt
+    );
+    assert_eq!(verify_item(&key, &as_deleted), Err(CoreError::Decrypt));
     let blanked = EncryptedItem {
         deleted: true,
         wrapped_item_key: Vec::new(),
         ..live.clone()
     };
+    assert_eq!(
+        decrypt_item(&key, &blanked).unwrap_err(),
+        CoreError::Decrypt
+    );
     assert_eq!(verify_item(&key, &blanked), Err(CoreError::Decrypt));
 
-    // A tombstone declared live: refused, also when the server dresses it with the wrapped key of
-    // an earlier live version of the same item.
+    // A tombstone declared live: refused. Without a key it is structurally not a live item.
     let t = tombstone(&key, uuid(1), hlc(6, 0, 1), Some(hlc(5, 0, 1)));
     let as_live = EncryptedItem {
         deleted: false,
         ..t.clone()
     };
-    assert!(decrypt_item(&key, &as_live).is_err());
-    assert!(verify_item(&key, &as_live).is_err());
+    assert!(matches!(
+        decrypt_item(&key, &as_live),
+        Err(CoreError::Malformed(_))
+    ));
+    assert!(matches!(
+        verify_item(&key, &as_live),
+        Err(CoreError::Malformed(_))
+    ));
+    // Dressed with the wrapped key of an earlier live version of the same item, it fails
+    // authentication.
     let resurrected = EncryptedItem {
         deleted: false,
         wrapped_item_key: live.wrapped_item_key.clone(),
@@ -750,6 +815,30 @@ fn flipped_deleted_flag_fails() {
         CoreError::Decrypt
     );
     assert_eq!(verify_item(&key, &resurrected), Err(CoreError::Decrypt));
+}
+
+#[test]
+fn genuine_tombstone_decrypt_is_malformed_tombstone() {
+    let key = account_key();
+    let t = tombstone(&key, uuid(1), hlc(6, 0, 1), None);
+    assert_eq!(
+        decrypt_item(&key, &t).unwrap_err(),
+        CoreError::Malformed("tombstone".into())
+    );
+    // The tombstone is authenticated first: under another account key it is a Decrypt failure,
+    // so a forged deletion is never mistaken for a real one.
+    assert_eq!(
+        decrypt_item(&account_key(), &t).unwrap_err(),
+        CoreError::Decrypt
+    );
+    assert_eq!(
+        decrypt_item(
+            &key,
+            &tombstone(&account_key(), uuid(1), hlc(6, 0, 1), None)
+        )
+        .unwrap_err(),
+        CoreError::Decrypt
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -842,6 +931,8 @@ fn secret_bearing_types_zeroize_on_drop() {
     assert_zeroize_on_drop::<CardData>();
     assert_zeroize_on_drop::<CustomField>();
     assert_zeroize_on_drop::<PasswordHistoryEntry>();
+    assert_zeroize_on_drop::<IdentityData>();
+    assert_zeroize_on_drop::<ItemKind>();
     assert_zeroize_on_drop::<Item>();
 }
 
@@ -876,9 +967,52 @@ fn zeroize_wipes_every_secret_field() {
     entry.zeroize();
     assert!(entry.password.is_empty());
 
+    let mut identity = identity_data();
+    identity.zeroize();
+    assert_eq!(identity.title, "");
+    assert_eq!(identity.first_name, "");
+    assert_eq!(identity.last_name, "");
+    assert_eq!(identity.email, "");
+    assert_eq!(identity.phone, "");
+    assert_eq!(identity.address, "");
+}
+
+#[test]
+fn item_zeroize_reaches_kind_custom_fields_and_history() {
+    // Login: the password and TOTP seed inside `kind`.
     let mut item = login_item(1);
     item.zeroize();
     assert!(item.notes.is_empty());
+    match &item.kind {
+        ItemKind::Login(login) => {
+            assert!(login.password.is_empty());
+            assert!(login.totp.is_none());
+            assert_eq!(login.username, "alice@example.org"); // not a secret: left alone
+        }
+        other => panic!("kind changed: {other:?}"),
+    }
+    // The vectors of secret-bearing entries are wiped element by element, then emptied.
+    assert!(item.custom_fields.is_empty());
+    assert!(item.password_history.is_empty());
+
+    // Every other kind's secrets.
+    let mut passkey = ItemKind::Passkey(passkey_data());
+    passkey.zeroize();
+    assert!(matches!(&passkey, ItemKind::Passkey(p) if p.private_key_pkcs8.is_empty()));
+
+    let mut card = ItemKind::Card(card_data());
+    card.zeroize();
+    assert!(matches!(&card, ItemKind::Card(c) if c.number.is_empty() && c.cvv.is_empty()));
+
+    let mut identity = ItemKind::Identity(identity_data());
+    identity.zeroize();
+    assert!(
+        matches!(&identity, ItemKind::Identity(i) if i.email.is_empty() && i.address.is_empty())
+    );
+
+    let mut note = ItemKind::SecureNote;
+    note.zeroize();
+    assert_eq!(note, ItemKind::SecureNote);
 }
 
 #[test]
@@ -891,6 +1025,13 @@ fn debug_output_redacts_secrets() {
         "1234-custom-value",
         "old-password-in-history",
         "private notes about this item",
+        // IdentityData: all personal data.
+        "Docteure",
+        "Aurelie",
+        "Delacroix",
+        "aurelie.delacroix@home.example",
+        "+33 1 23 45 67 89",
+        "1 rue de la Paix",
     ];
     let mut dumps = Vec::new();
     for (_, kind) in all_kinds() {
@@ -899,6 +1040,8 @@ fn debug_output_redacts_secrets() {
         dumps.push(format!("{item:#?}"));
         dumps.push(format!("{:?}", item.kind));
     }
+    dumps.push(format!("{:?}", identity_data()));
+    dumps.push(format!("{:#?}", identity_data()));
     let passkey = format!("{:?}", passkey_data());
     assert!(!passkey.contains("171"), "pkcs8 bytes leaked: {passkey}");
     assert!(passkey.contains("***"));
@@ -917,6 +1060,9 @@ fn debug_output_redacts_secrets() {
     let card = format!("{:?}", card_data());
     assert!(card.contains("Alice Martin"));
     assert!(card.contains("***"));
+    let identity = format!("{:?}", identity_data());
+    assert!(identity.contains("IdentityData"));
+    assert!(identity.contains("***"));
 }
 
 // ---------------------------------------------------------------------------
