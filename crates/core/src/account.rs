@@ -32,6 +32,17 @@
 //! must obtain the `auth_key` from the account functions and never derive it
 //! separately.
 //!
+//! # The device-list root
+//!
+//! [`devlist_root`] derives, from the master password, the identity that signs
+//! the [device list](crate::devices) (`HKDF-SHA-512(master key,
+//! "sanctum/v2/devlist-root")`). It is the only authority over which devices
+//! belong to the account: unlocking the vault does not give it to a device, the
+//! caller asks for the password again each time. It is a function of the
+//! password **and the salt**, so [`change_password`] and [`recover`] (new salt)
+//! change it, while [`rotate_account_key`] (same salt, same password) does not.
+//! [`recover`] cannot carry the device list over; see [`devlist_root`].
+//!
 //! # Preconditions shared by the functions taking an [`UnlockedAccount`]
 //!
 //! The `acc` argument must be the account obtained from the *same* `bundle`
@@ -46,7 +57,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::aead::{open, seal};
-use crate::kdf::{derive_master_key, derive_subkeys, hkdf32, KdfParams, SubKeys};
+use crate::identity::DeviceIdentity;
+use crate::kdf::{
+    derive_master_key, derive_subkeys, devlist_root_seed, hkdf32, KdfParams, SubKeys,
+};
 use crate::{CoreError, SecretKey32};
 
 /// The only bundle format version this code reads and writes.
@@ -145,6 +159,64 @@ pub fn unlock(password: &str, bundle: &AccountBundle) -> Result<UnlockedAccount,
         account_key,
         auth_key,
     })
+}
+
+/// Derives the **device-list root identity**: the only key that can change the
+/// membership of the [device list](crate::devices).
+///
+/// The master key is re-derived from `password` (Argon2id, with the bundle's
+/// salt and parameters, validated exactly as [`unlock`] does), and the password
+/// is proven by unwrapping `wrapped_account_key`, as [`unlock`] does. The root
+/// is then `DeviceIdentity::from_seed(HKDF-SHA-512(master key,
+/// "sanctum/v2/devlist-root"))`: a pure function of the password and of the
+/// bundle's salt. The master key and the unwrapped account key are wiped before
+/// returning.
+///
+/// # What callers do with it
+///
+/// Nothing keeps the root between uses. A device that pairs a new device,
+/// revokes one, or rotates the root asks for the master password **again**,
+/// calls this function, signs, and drops the returned identity right away.
+/// Unlocking the vault does not give a device the root: a stolen, unlocked
+/// device cannot change the list.
+///
+/// The root *public* key is published in the device list. It is derived from
+/// the master key, i.e. after Argon2id, so publishing it gives nobody a faster
+/// way to test password guesses than `wrapped_account_key` already does (both
+/// are checked against the output of the same Argon2id).
+///
+/// # Password changes and recovery
+///
+/// The salt is new at every [`change_password`] and [`recover`], so the root
+/// changes with them. After a password change, the user rotates the device
+/// list's root (`DeviceList::rotate_root`, called with the old and the new
+/// root) so that the new one is accepted and the old one retires.
+///
+/// A recovery (forgotten password) has no old root to sign a rotation: the
+/// recovered account **starts a new device list** (a new genesis under the new
+/// root) and the devices are paired again. The device list is not carried over.
+/// [`rotate_account_key`] keeps the salt and the password, so the root and the
+/// list stay.
+///
+/// # Errors
+///
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, the wrapped key
+///   is not a valid envelope, or it does not hold a 32-byte key.
+/// - [`CoreError::WeakKdfParams`] if the bundle's KDF parameters are outside
+///   the accepted range.
+/// - [`CoreError::WrongPassword`] if the password is wrong, or the bundle was
+///   tampered with (the two cannot be told apart).
+pub fn devlist_root(password: &str, bundle: &AccountBundle) -> Result<DeviceIdentity, CoreError> {
+    check_version(bundle)?;
+    let master = derive_master_key(password, &bundle.salt, &bundle.kdf)?;
+    let SubKeys { wrap_key, .. } = derive_subkeys(&master);
+    // Only the proof matters: the account key is wiped as soon as it is dropped.
+    let _account_key = unwrap_account_key(
+        &wrap_key,
+        &bundle.wrapped_account_key,
+        &account_aad(&bundle.account_id),
+    )?;
+    Ok(DeviceIdentity::from_seed(devlist_root_seed(&master)))
 }
 
 /// Replaces the master password, keeping the account key.

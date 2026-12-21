@@ -149,6 +149,23 @@ pub(crate) fn derive_subkeys(master: &SecretKey32) -> SubKeys {
     }
 }
 
+/// Derives the seed of the device-list root identity from the master key.
+///
+/// HKDF-SHA-512 with `info = "sanctum/v2/devlist-root"`: a purpose of its own,
+/// distinct from the wrap and auth sub-keys. The seed becomes a
+/// [`DeviceIdentity`](crate::identity::DeviceIdentity) in
+/// [`account::devlist_root`](crate::account::devlist_root); that is the only
+/// caller, so the root never exists without the master password.
+///
+/// The seed is written straight into its final wiped buffer, without a by-value
+/// temporary.
+pub(crate) fn devlist_root_seed(master: &SecretKey32) -> Zeroizing<[u8; 32]> {
+    let key = hkdf32(master.expose(), b"sanctum/v2/devlist-root");
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(key.expose());
+    seed
+}
+
 /// HKDF-SHA-512 (RFC 5869) with no salt and a 32-byte output.
 ///
 /// `ikm` must already be high-entropy key material (a master key, a shared
@@ -217,5 +234,23 @@ mod tests {
             subkeys.auth_key.expose(),
             &hex32("6d12851ca904de3a9ff8ebf38278f724b3f418ff383631b6672dff6eb3d874bb")
         );
+    }
+
+    #[test]
+    fn devlist_root_seed_uses_its_own_label() {
+        let master = SecretKey32::from_bytes([42u8; 32]);
+        let seed = devlist_root_seed(&master);
+        assert_eq!(
+            seed.as_slice(),
+            hkdf32(master.expose(), b"sanctum/v2/devlist-root").expose()
+        );
+        // Not the master key, and not another purpose-specific sub-key.
+        let subkeys = derive_subkeys(&master);
+        assert_ne!(seed.as_slice(), master.expose());
+        assert_ne!(seed.as_slice(), subkeys.wrap_key.expose());
+        assert_ne!(seed.as_slice(), subkeys.auth_key.expose());
+        // A different master key gives a different seed.
+        let other = SecretKey32::from_bytes([43u8; 32]);
+        assert_ne!(devlist_root_seed(&other).as_slice(), seed.as_slice());
     }
 }

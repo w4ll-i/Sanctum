@@ -1,12 +1,14 @@
 use regex::Regex;
 use sanctum_core::account::{
-    add_recovery_key, change_password, create_account, recover, rotate_account_key, unlock,
-    AccountBundle,
+    add_recovery_key, change_password, create_account, devlist_root, recover, rotate_account_key,
+    unlock, AccountBundle,
 };
 use sanctum_core::aead::seal;
+use sanctum_core::identity::DeviceIdentity;
 use sanctum_core::kdf::{derive_master_key, hkdf32, KdfParams};
 use sanctum_core::{CoreError, SecretKey32};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const KDF: KdfParams = KdfParams::MIN;
 const PASSWORD: &str = "correct horse battery staple";
@@ -542,4 +544,136 @@ fn add_recovery_key_rejects_account_of_another_bundle_in_debug_builds() {
     let (mut bundle, _) = new_account();
     let (_, other_acc) = new_account();
     let _ = add_recovery_key(&other_acc, &mut bundle);
+}
+
+// ---------------------------------------------------------------------------
+// devlist_root: the identity that signs the device list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn devlist_root_wrong_password_is_wrong_password() {
+    let (bundle, _) = new_account();
+    assert_eq!(
+        devlist_root("not the password", &bundle).unwrap_err(),
+        CoreError::WrongPassword
+    );
+    // Nothing is returned for an almost-right password either.
+    assert_eq!(
+        devlist_root("correct horse battery stapl", &bundle).unwrap_err(),
+        CoreError::WrongPassword
+    );
+}
+
+#[test]
+fn devlist_root_is_deterministic_for_the_same_password_and_bundle() {
+    let (bundle, _) = new_account();
+    let first = devlist_root(PASSWORD, &bundle).unwrap();
+    let second = devlist_root(PASSWORD, &bundle).unwrap();
+    assert_eq!(first.public(), second.public());
+    assert_eq!(first.seed().as_slice(), second.seed().as_slice());
+}
+
+#[test]
+fn devlist_root_follows_the_documented_derivation() {
+    let (bundle, _) = new_account();
+    let master = derive_master_key(PASSWORD, &bundle.salt, &bundle.kdf).unwrap();
+    let expected = hkdf32(master.expose(), b"sanctum/v2/devlist-root");
+    let root = devlist_root(PASSWORD, &bundle).unwrap();
+    assert_eq!(root.seed().as_slice(), expected.expose().as_slice());
+}
+
+#[test]
+fn devlist_root_differs_after_change_password() {
+    let (bundle, acc) = new_account();
+    let before = devlist_root(PASSWORD, &bundle).unwrap();
+
+    // Another password.
+    let (changed, _) = change_password(&acc, &bundle, "another password", KDF).unwrap();
+    let after = devlist_root("another password", &changed).unwrap();
+    assert_ne!(before.public(), after.public());
+
+    // The same password again still gives another root: the salt is new.
+    let (same_password, _) = change_password(&acc, &bundle, PASSWORD, KDF).unwrap();
+    let again = devlist_root(PASSWORD, &same_password).unwrap();
+    assert_ne!(before.public(), again.public());
+
+    // The old password does not give the new root any more.
+    assert_eq!(
+        devlist_root(PASSWORD, &changed).unwrap_err(),
+        CoreError::WrongPassword
+    );
+}
+
+#[test]
+fn devlist_root_differs_after_recovery() {
+    // Recovery (a forgotten password) starts a new device list: the new
+    // password and salt give another root.
+    let (mut bundle, acc) = new_account();
+    let before = devlist_root(PASSWORD, &bundle).unwrap();
+    let code = add_recovery_key(&acc, &mut bundle);
+    let (recovered_bundle, _) = recover(&code, &bundle, PASSWORD, KDF).unwrap();
+    let after = devlist_root(PASSWORD, &recovered_bundle).unwrap();
+    assert_ne!(before.public(), after.public());
+}
+
+#[test]
+fn devlist_root_survives_account_key_rotation() {
+    // Rotating the account key keeps the password and the salt: the root, and
+    // with it the device list, stays.
+    let (bundle, acc) = new_account();
+    let before = devlist_root(PASSWORD, &bundle).unwrap();
+    let (rotated, _, _) = rotate_account_key(&acc, &bundle, PASSWORD).unwrap();
+    let after = devlist_root(PASSWORD, &rotated).unwrap();
+    assert_eq!(before.public(), after.public());
+}
+
+#[test]
+fn devlist_root_is_not_any_other_identity_of_the_account() {
+    let (bundle, acc) = new_account();
+    let root = devlist_root(PASSWORD, &bundle).unwrap().public();
+    let master = derive_master_key(PASSWORD, &bundle.salt, &bundle.kdf).unwrap();
+
+    let seeds = [
+        *master.expose(),
+        *acc.account_key().expose(),
+        *acc.auth_key.expose(),
+        *hkdf32(master.expose(), b"sanctum/v2/wrap").expose(),
+    ];
+    for seed in seeds {
+        let identity = DeviceIdentity::from_seed(Zeroizing::new(seed));
+        assert_ne!(identity.public(), root);
+    }
+    assert_ne!(DeviceIdentity::generate().public(), root);
+}
+
+#[test]
+fn devlist_root_checks_the_bundle_like_unlock() {
+    let (bundle, _) = new_account();
+
+    let mut wrong_version = bundle.clone();
+    wrong_version.version = 3;
+    assert!(matches!(
+        devlist_root(PASSWORD, &wrong_version).unwrap_err(),
+        CoreError::Malformed(_)
+    ));
+
+    let mut weak = bundle.clone();
+    weak.kdf = KdfParams { t: 2, ..KDF };
+    assert_eq!(
+        devlist_root(PASSWORD, &weak).unwrap_err(),
+        CoreError::WeakKdfParams
+    );
+
+    // A bundle moved to another account id does not unwrap: wrong password,
+    // as for `unlock`.
+    let mut moved = bundle.clone();
+    moved.account_id = Uuid::from_u128(1);
+    assert_eq!(
+        devlist_root(PASSWORD, &moved).unwrap_err(),
+        CoreError::WrongPassword
+    );
+
+    let mut broken = bundle;
+    broken.wrapped_account_key = vec![1, 2, 3];
+    assert!(devlist_root(PASSWORD, &broken).is_err());
 }
