@@ -32,8 +32,8 @@
 //!   conflict fails authentication.
 //! - A live item cannot be declared deleted, nor a tombstone declared live:
 //!   `deleted` is part of the AAD too.
-//! - Rotating the account key only re-wraps the 32-byte item keys
-//!   ([`rewrap_item_key`]); the blobs of live items are never re-encrypted.
+//! - Rotating the account key re-encrypts every item as a *new version*
+//!   ([`reencrypt_item`]): fresh item key, fresh blob, a newer `hlc`.
 //!
 //! # Tombstones
 //!
@@ -44,7 +44,8 @@
 //! holder of the account key can therefore produce a valid tombstone, so a
 //! server cannot delete items by forging deletions; [`verify_item`] checks
 //! this for live items and tombstones alike, without decrypting any content.
-//! Rotating the account key re-seals the tombstone under the new one.
+//! Rotating the account key replaces the tombstone by a new one, sealed under
+//! the new key ([`reencrypt_item`]).
 
 use std::io;
 
@@ -227,42 +228,61 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
     Ok(item)
 }
 
-/// Re-wraps `e` from the account key `old` to `new` (account key rotation).
+/// Re-encrypts `e` from the account key `old` to `new` (account key rotation),
+/// as a **new version** of the item stamped `new_hlc`.
 ///
-/// - A live item: the blob is authenticated under its old item key first (so
-///   garbage is rejected here, not after the rotation), then only
-///   `wrapped_item_key` changes; `blob`, `hlc` and the rest are untouched.
-/// - A tombstone: it is checked under `old`, then sealed again under `new`
-///   (same `id`, `hlc`, `prev_hlc`), so that it still verifies after the
-///   rotation. A forged tombstone is refused rather than blessed with the new
-///   key.
+/// - A live item: decrypted under `old`, then encrypted again under `new` with
+///   a *fresh* item key and a fresh blob, `prev_hlc = Some(e.hlc)`.
+/// - A tombstone: checked under `old`, then replaced by a new tombstone sealed
+///   under `new`, `prev_hlc = Some(e.hlc)`. A forged tombstone is refused
+///   rather than blessed with the new key.
+///
+/// Why a new version, and not the same record with only its key re-wrapped:
+///
+/// - The old item keys are not carried over. A device that was revoked may
+///   have kept them (or copies of the old wrapped keys); a blob that is still
+///   encrypted under one of them would stay readable to it. Re-encrypting makes
+///   the current blobs independent of everything the old account key ever
+///   unlocked.
+/// - No two authentic records share an `hlc`. A re-wrapped record would be a
+///   twin of the original (same `hlc`, `prev_hlc` and `blob`, different
+///   `wrapped_item_key`), and the merge could not tell which one is the
+///   up-to-date one. A new version with a newer `hlc` simply wins everywhere.
+///
+/// `new_hlc` is expected to come from the device's clock (see
+/// `sync::merge::edit_hlc`). The cost is that rotation rewrites every blob.
+/// Versions in an item's history stay sealed under the old key; handling them
+/// is up to the caller.
 ///
 /// # Errors
 ///
 /// - [`CoreError::Decrypt`] if `old` does not unwrap the key, or the blob (or
-///   tombstone) does not authenticate.
-/// - [`CoreError::Malformed`] if the unwrapped key is not 32 bytes, or the
-///   blob or tombstone is structurally invalid.
-pub fn rewrap_item_key(
+///   tombstone) does not authenticate (for a well-formed record).
+/// - [`CoreError::Malformed`] if the unwrapped key is not 32 bytes, the blob or
+///   tombstone is structurally invalid, or the content is not a valid item (see
+///   [`decrypt_item`]); also if `new_hlc` is not greater than `e.hlc`, which
+///   would make a twin of `e` or a version that loses against it. This is
+///   checked once `e` has authenticated.
+pub fn reencrypt_item(
     old: &SecretKey32,
     new: &SecretKey32,
     e: &EncryptedItem,
+    new_hlc: Hlc,
 ) -> Result<EncryptedItem, CoreError> {
+    let not_newer = || CoreError::Malformed("new hlc must be greater than the current one".into());
+
     if e.deleted {
         verify_item(old, e)?;
-        return Ok(tombstone(new, e.id, e.hlc, e.prev_hlc));
+        if new_hlc <= e.hlc {
+            return Err(not_newer());
+        }
+        return Ok(tombstone(new, e.id, new_hlc, Some(e.hlc)));
     }
-    let item_key = unwrap_item_key(old, e)?;
-    // Same check as `verify_item` for a live item, reusing the key just unwrapped.
-    open(&item_key, &e.blob, &e.aad())?;
-    Ok(EncryptedItem {
-        id: e.id,
-        hlc: e.hlc,
-        prev_hlc: e.prev_hlc,
-        deleted: e.deleted,
-        wrapped_item_key: seal(new, item_key.expose(), &key_aad(&e.id)),
-        blob: e.blob.clone(),
-    })
+    let item = decrypt_item(old, e)?;
+    if new_hlc <= e.hlc {
+        return Err(not_newer());
+    }
+    encrypt_item(new, &item, new_hlc, Some(e.hlc))
 }
 
 // ---------------------------------------------------------------------------

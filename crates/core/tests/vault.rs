@@ -5,7 +5,7 @@ use sanctum_core::identity::DeviceId;
 use sanctum_core::kdf::hkdf32;
 use sanctum_core::sync::hlc::Hlc;
 use sanctum_core::vault::{
-    decrypt_item, encrypt_item, rewrap_item_key, tombstone, verify_item, CardData, CustomField,
+    decrypt_item, encrypt_item, reencrypt_item, tombstone, verify_item, CardData, CustomField,
     EncryptedItem, FolderData, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
     PasswordHistoryEntry, MAX_CUSTOM_ICON_BYTES,
 };
@@ -454,7 +454,7 @@ fn unwrapped_item_key_must_be_32_bytes() {
         Err(CoreError::Malformed(_))
     ));
     assert!(matches!(
-        rewrap_item_key(&key, &account_key(), &envelope),
+        reencrypt_item(&key, &account_key(), &envelope, hlc(2, 0, 1)),
         Err(CoreError::Malformed(_))
     ));
 }
@@ -489,12 +489,12 @@ fn garbage_blob_and_key_never_panic() {
         };
         assert!(decrypt_item(&key, &e).is_err());
         assert!(verify_item(&key, &e).is_err());
-        assert!(rewrap_item_key(&key, &account_key(), &e).is_err());
+        assert!(reencrypt_item(&key, &account_key(), &e, hlc(2, 0, 1)).is_err());
 
         let t = EncryptedItem { deleted: true, ..e };
         assert!(decrypt_item(&key, &t).is_err());
         assert!(verify_item(&key, &t).is_err());
-        assert!(rewrap_item_key(&key, &account_key(), &t).is_err());
+        assert!(reencrypt_item(&key, &account_key(), &t, hlc(2, 0, 1)).is_err());
     }
 }
 
@@ -503,58 +503,85 @@ fn garbage_blob_and_key_never_panic() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rewrap_then_decrypt_with_new_key() {
+fn reencrypt_then_decrypt_with_new_key() {
     let old = account_key();
     let new = account_key();
     let item = login_item(1);
     let original = encrypt_item(&old, &item, hlc(5, 1, 1), Some(hlc(4, 0, 1))).unwrap();
+    let new_hlc = hlc(9, 0, 2);
 
-    let rewrapped = rewrap_item_key(&old, &new, &original).unwrap();
+    let rotated = reencrypt_item(&old, &new, &original, new_hlc).unwrap();
 
-    // The blob, the hlc, the lineage and the id are untouched; only the wrapped key changes.
-    assert_eq!(rewrapped.blob, original.blob);
-    assert_eq!(rewrapped.hlc, original.hlc);
-    assert_eq!(rewrapped.prev_hlc, original.prev_hlc);
-    assert_eq!(rewrapped.id, original.id);
-    assert_eq!(rewrapped.deleted, original.deleted);
-    assert_ne!(rewrapped.wrapped_item_key, original.wrapped_item_key);
+    // A new version of the same item: new timestamp, following the one it replaces.
+    assert_eq!(rotated.id, original.id);
+    assert_eq!(rotated.hlc, new_hlc);
+    assert_eq!(rotated.prev_hlc, Some(original.hlc));
+    assert!(!rotated.deleted);
+    // A fresh item key and a fresh blob: nothing of the old envelope is carried over.
+    assert_ne!(rotated.wrapped_item_key, original.wrapped_item_key);
+    assert_ne!(rotated.blob, original.blob);
 
-    assert_eq!(decrypt_item(&new, &rewrapped).unwrap(), item);
+    assert_eq!(decrypt_item(&new, &rotated).unwrap(), item);
+    verify_item(&new, &rotated).unwrap();
     assert_eq!(
-        decrypt_item(&old, &rewrapped).unwrap_err(),
+        decrypt_item(&old, &rotated).unwrap_err(),
         CoreError::Decrypt
     );
-    // Rewrapping with the wrong old key fails.
+    // Re-encrypting with the wrong old key fails.
     assert_eq!(
-        rewrap_item_key(&new, &account_key(), &original).unwrap_err(),
+        reencrypt_item(&new, &account_key(), &original, new_hlc).unwrap_err(),
         CoreError::Decrypt
     );
 }
 
 #[test]
-fn tombstone_verifies_after_rewrap() {
+fn reencrypt_must_produce_a_newer_version() {
+    let old = account_key();
+    let new = account_key();
+    let at = hlc(5, 1, 1);
+    let live = encrypt_item(&old, &login_item(1), at, None).unwrap();
+    let dead = tombstone(&old, uuid(2), at, None);
+
+    // Same timestamp or older: it would be a twin of the version it replaces, or lose to it.
+    for not_newer in [at, hlc(5, 0, 1), hlc(4, 9, 9), hlc(0, 0, 0)] {
+        for e in [&live, &dead] {
+            assert!(matches!(
+                reencrypt_item(&old, &new, e, not_newer),
+                Err(CoreError::Malformed(_))
+            ));
+        }
+    }
+    // The smallest steps up are fine.
+    assert!(reencrypt_item(&old, &new, &live, hlc(5, 1, 2)).is_ok());
+    assert!(reencrypt_item(&old, &new, &dead, hlc(5, 2, 1)).is_ok());
+}
+
+#[test]
+fn tombstone_verifies_after_reencrypt() {
     let old = account_key();
     let new = account_key();
     let prev = hlc(4, 0, 1);
     let t = tombstone(&old, uuid(1), hlc(5, 0, 1), Some(prev));
     verify_item(&old, &t).unwrap();
+    let new_hlc = hlc(9, 0, 1);
 
-    let rewrapped = rewrap_item_key(&old, &new, &t).unwrap();
+    let rotated = reencrypt_item(&old, &new, &t, new_hlc).unwrap();
 
-    // Same record, sealed again under the new account key.
-    assert_eq!(rewrapped.id, t.id);
-    assert_eq!(rewrapped.hlc, t.hlc);
-    assert_eq!(rewrapped.prev_hlc, t.prev_hlc);
-    assert!(rewrapped.deleted);
-    assert!(rewrapped.wrapped_item_key.is_empty());
-    verify_item(&new, &rewrapped).unwrap();
-    assert_eq!(verify_item(&old, &rewrapped), Err(CoreError::Decrypt));
+    // A new tombstone, sealed under the new account key, following the old one.
+    assert_eq!(rotated.id, t.id);
+    assert_eq!(rotated.hlc, new_hlc);
+    assert_eq!(rotated.prev_hlc, Some(t.hlc));
+    assert!(rotated.deleted);
+    assert!(rotated.wrapped_item_key.is_empty());
+    verify_item(&new, &rotated).unwrap();
+    assert_eq!(verify_item(&old, &rotated), Err(CoreError::Decrypt));
 }
 
 #[test]
-fn rewrap_rejects_live_item_with_garbage_blob() {
+fn reencrypt_rejects_live_item_with_garbage_blob() {
     let old = account_key();
     let new = account_key();
+    let new_hlc = hlc(9, 0, 1);
     let good = encrypt_item(&old, &login_item(1), hlc(5, 0, 1), Some(hlc(4, 0, 1))).unwrap();
 
     // Authentic wrapped key, but the blob is junk, altered, replayed or moved.
@@ -583,7 +610,7 @@ fn rewrap_rejects_live_item_with_garbage_blob() {
         },
     ] {
         assert_eq!(
-            rewrap_item_key(&old, &new, &bad).unwrap_err(),
+            reencrypt_item(&old, &new, &bad, new_hlc).unwrap_err(),
             CoreError::Decrypt
         );
     }
@@ -594,18 +621,18 @@ fn rewrap_rejects_live_item_with_garbage_blob() {
             ..good.clone()
         };
         assert!(matches!(
-            rewrap_item_key(&old, &new, &bad),
+            reencrypt_item(&old, &new, &bad, new_hlc),
             Err(CoreError::Malformed(_))
         ));
     }
-    assert!(rewrap_item_key(&old, &new, &good).is_ok());
+    assert!(reencrypt_item(&old, &new, &good, new_hlc).is_ok());
 }
 
 #[test]
-fn rewrapping_a_forged_tombstone_fails() {
+fn reencrypting_a_forged_tombstone_fails() {
     let forged = tombstone(&account_key(), uuid(1), hlc(5, 0, 1), None);
     assert_eq!(
-        rewrap_item_key(&account_key(), &account_key(), &forged).unwrap_err(),
+        reencrypt_item(&account_key(), &account_key(), &forged, hlc(9, 0, 1)).unwrap_err(),
         CoreError::Decrypt
     );
 }

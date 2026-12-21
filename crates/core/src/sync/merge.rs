@@ -6,7 +6,7 @@
 //! so two devices (or a device and a relay) that have seen the same versions end
 //! up with the same state, whatever the order or the number of batches:
 //!
-//! - Versions are identified by their [`Hlc`](super::hlc::Hlc); a version seen twice counts once.
+//! - Versions are identified by their [`Hlc`]; a version seen twice counts once.
 //! - `current` is the version with the greatest `hlc`. The `HISTORY_CAP`
 //!   versions just before it, oldest first, are the `history`. Anything older is
 //!   dropped.
@@ -19,6 +19,12 @@
 //!   later and turns out to be the one that `current` follows.
 //! - Deleting is a version like any other (a tombstone): a later edit
 //!   resurrects the item, a later deletion deletes it.
+//! - Honest devices never produce two different records with the same `hlc`
+//!   (not even account key rotation: [`reencrypt_item`](crate::vault::reencrypt_item)
+//!   makes a new version). Should it happen anyway, through a bug or, on the
+//!   unverified relay path, a forgery, the record with the greater JSON
+//!   serialization is kept and the other dropped, so that every device still
+//!   agrees.
 //!
 //! Dropping the oldest versions keeps the merge order-independent: keeping the
 //! newest 21 versions of a set is the same as keeping the newest 21 of the
@@ -33,14 +39,15 @@
 //!   client that called it would let whoever sits between the server and the
 //!   client forge deletions or overwrite items: the hlc and the lineage of a
 //!   record are only meaningful once authenticated.
-//! - [`apply_local`] stores a version this device just wrote.
+//! - [`apply_local`] stores a version this device just wrote, stamped with
+//!   [`edit_hlc`].
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
-use super::hlc::HlcClock;
+use super::hlc::{next_counter, Hlc, HlcClock};
 use crate::vault::{verify_item, EncryptedItem};
 use crate::SecretKey32;
 
@@ -136,8 +143,9 @@ pub struct MergeReport {
     /// The record changed the store: it became the current version, or went
     /// into the history of an item.
     pub applied: Vec<Uuid>,
-    /// The record changed nothing: already known (the same version again), or
-    /// older than everything the history still keeps.
+    /// The record changed nothing: already known (the same version again),
+    /// older than everything the history still keeps, or it lost a tie against
+    /// a different record with the same `hlc` (see the module documentation).
     pub ignored: Vec<Uuid>,
     /// Records that were applied and left their item in conflict.
     pub conflicts: Vec<Uuid>,
@@ -148,8 +156,9 @@ pub struct MergeReport {
     ///
     /// Such a version stays the current one until something with a greater
     /// `hlc` replaces it, and the local clock does not catch up with it: an
-    /// edit made here in the meantime is older than it and ends up in the
-    /// history. Callers should surface this list to the user.
+    /// edit stamped by a plain [`HlcClock::tick`] would be older than it and
+    /// end up in the history. Stamp edits with [`edit_hlc`], which goes past
+    /// the version being edited, and surface this list to the user.
     pub skewed: Vec<Uuid>,
     /// Records refused by [`apply_remote_verified`] because they do not
     /// authenticate. They are never stored and never touch the clock. Always
@@ -157,7 +166,47 @@ pub struct MergeReport {
     pub rejected: Vec<Uuid>,
 }
 
-/// Merges a version this device just wrote.
+/// The timestamp for a new version of an item, to be used by every edit,
+/// deletion or re-encryption of an item that already exists.
+///
+/// `current` is the `hlc` of the version being replaced (`None` for a brand new
+/// item). The result is greater than both `clock.tick(now_ms)` and `current`,
+/// and carries this clock's device id: a plain `tick` alone is not enough when
+/// the version being edited comes from a device whose clock is ahead of this
+/// one, in particular a *skewed* one that [`HlcClock::observe`] refused to
+/// follow (see [`MergeReport::skewed`]). An edit stamped by `tick` would then
+/// be older than the version it edits, lose the merge, and land in the history
+/// with the item flagged in conflict. Stamped here, it wins.
+///
+/// When the stamp had to go past the clock (the version being edited is ahead
+/// of it), the clock follows it, so that later stamps stay above, unless the
+/// stamp is beyond the drift limit ([`MAX_DRIFT_MS`](super::hlc::MAX_DRIFT_MS)):
+/// the clock is then left alone, so that a far-future version cannot drag it
+/// into the future for good. Editing that item again is still safe, since
+/// the next stamp is computed from its new current version in the same way.
+///
+/// "Greater than `current`" holds everywhere except at the absolute maximum
+/// timestamp, where there is nothing above (see [`HlcClock`]).
+pub fn edit_hlc(clock: &mut HlcClock, current: Option<&Hlc>, now_ms: u64) -> Hlc {
+    let ticked = clock.tick(now_ms);
+    let Some(current) = current else {
+        return ticked;
+    };
+    let (wall_ms, counter) = next_counter(current.wall_ms, current.counter);
+    let after_current = Hlc {
+        wall_ms,
+        counter,
+        device: ticked.device,
+    };
+    if ticked >= after_current {
+        return ticked;
+    }
+    // Refused only when beyond the drift limit, which is what we want then.
+    let _ = clock.observe(&after_current, now_ms);
+    after_current
+}
+
+/// Merges a version this device just wrote (stamped with [`edit_hlc`]).
 ///
 /// It follows the very same rules as [`apply_remote`]; the clock is not
 /// involved, since the version was stamped by it in the first place.
@@ -296,8 +345,10 @@ fn merge_one(store: &mut impl ItemStore, incoming: EncryptedItem) -> Outcome {
 /// history. `None` only for an empty set.
 ///
 /// Two versions with the same `hlc` but different content cannot come from an
-/// honest device (an hlc is never reused); only a bug or a forgery gets here.
-/// To keep every device in agreement anyway, the one with the greater
+/// honest device (an hlc is never reused, and account key rotation makes new
+/// versions rather than twins). Only a bug, or a forgery on the unverified
+/// relay path ([`apply_remote`]; the verified path rejects forgeries), gets
+/// here. To keep every device in agreement anyway, the one with the greater
 /// serialization wins and the other is dropped without trace.
 fn resolve(mut versions: Vec<EncryptedItem>) -> Option<(EncryptedItem, Vec<EncryptedItem>)> {
     versions.sort_by(|a, b| a.hlc.cmp(&b.hlc).then_with(|| tie_break(a, b)));

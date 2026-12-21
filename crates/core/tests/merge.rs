@@ -1,11 +1,18 @@
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use sanctum_core::identity::DeviceId;
 use sanctum_core::sync::hlc::{Hlc, HlcClock, MAX_DRIFT_MS};
 use sanctum_core::sync::merge::{
-    apply_local, apply_remote, apply_remote_verified, ItemStore, MemoryStore, MergeReport,
-    StoredItem, HISTORY_CAP,
+    apply_local, apply_remote, apply_remote_verified, edit_hlc, ItemStore, MemoryStore,
+    MergeReport, StoredItem, HISTORY_CAP,
 };
-use sanctum_core::vault::{encrypt_item, tombstone, EncryptedItem, Item, ItemKind};
+use sanctum_core::vault::{
+    encrypt_item, reencrypt_item, tombstone, verify_item, EncryptedItem, Item, ItemKind,
+};
 use sanctum_core::SecretKey32;
 use uuid::Uuid;
 
@@ -776,6 +783,176 @@ fn verified_merge_is_idempotent() {
 }
 
 // ---------------------------------------------------------------------------
+// Account key rotation
+// ---------------------------------------------------------------------------
+
+fn key_b() -> SecretKey32 {
+    SecretKey32::from_bytes([42; 32])
+}
+
+#[test]
+fn rotation_versions_win_and_converge() {
+    let (a, b) = (account_key(), key_b());
+    // Three items under key A: one edited twice, one untouched, one deleted.
+    let v1 = encrypt_item(&a, &note(1), at(10), None).unwrap();
+    let v2 = encrypt_item(&a, &note(1), at(20), Some(v1.hlc)).unwrap();
+    let only = encrypt_item(&a, &note(2), at(10), None).unwrap();
+    let before = encrypt_item(&a, &note(3), at(10), None).unwrap();
+    let gone = tombstone(&a, uuid(3), at(30), Some(before.hlc));
+    let old_versions = vec![v1, v2.clone(), only.clone(), before, gone.clone()];
+
+    let mut first = MemoryStore::new();
+    let mut second = MemoryStore::new();
+    for store in [&mut first, &mut second] {
+        let report = apply_remote_verified(store, &mut clock(), &a, old_versions.clone(), NOW);
+        assert!(report.rejected.is_empty());
+    }
+
+    // Rotation: every current version is re-encrypted as a new version, under key B.
+    let rotated: Vec<EncryptedItem> = [(&v2, 101), (&only, 102), (&gone, 103)]
+        .into_iter()
+        .map(|(e, wall)| reencrypt_item(&a, &b, e, at(wall)).unwrap())
+        .collect();
+
+    // Two devices receive them in different orders and groupings.
+    let report = apply_remote_verified(&mut first, &mut clock(), &b, rotated.clone(), NOW);
+    assert_eq!(report.applied, vec![uuid(1), uuid(2), uuid(3)]);
+    let mut reversed = rotated.clone();
+    reversed.reverse();
+    for e in reversed {
+        let report = apply_remote_verified(&mut second, &mut clock(), &b, vec![e], NOW);
+        assert!(report.rejected.is_empty());
+    }
+
+    for n in 1..=3 {
+        let (x, y) = (stored(&first, n), stored(&second, n));
+        assert_eq!(
+            (&x.current, &x.history, x.conflict),
+            (&y.current, &y.history, y.conflict)
+        );
+        // The rotated version is the current one, authentic under B, and follows the old one.
+        verify_item(&b, &x.current).unwrap();
+        assert!(rotated.contains(&x.current));
+        assert_eq!(x.current.prev_hlc, x.history.last().map(|h| h.hlc));
+        assert!(!x.conflict);
+    }
+    assert!(stored(&first, 3).current.deleted);
+}
+
+#[test]
+fn a_record_sealed_under_the_old_key_is_rejected_after_rotation() {
+    let (a, b) = (account_key(), key_b());
+    let old = encrypt_item(&a, &note(1), at(10), None).unwrap();
+    let mut store = MemoryStore::new();
+    apply_remote_verified(&mut store, &mut clock(), &a, vec![old.clone()], NOW);
+    let rotated = reencrypt_item(&a, &b, &old, at(100)).unwrap();
+    apply_remote_verified(&mut store, &mut clock(), &b, vec![rotated.clone()], NOW);
+
+    // A revoked device, still holding key A, pushes a newer edit and a deletion.
+    let stale_edit = encrypt_item(&a, &note(1), at(200), Some(rotated.hlc)).unwrap();
+    let stale_delete = tombstone(&a, uuid(1), at(201), Some(rotated.hlc));
+    let report = apply_remote_verified(
+        &mut store,
+        &mut clock(),
+        &b,
+        vec![stale_edit, stale_delete],
+        NOW,
+    );
+
+    assert_eq!(report.rejected, vec![uuid(1), uuid(1)]);
+    assert_eq!(stored(&store, 1).current, rotated);
+}
+
+// ---------------------------------------------------------------------------
+// Stamping an edit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn edit_on_top_of_skewed_version_wins() {
+    let mut store = MemoryStore::new();
+    let mut mine = clock();
+    let skewed = live(1, at(NOW + MAX_DRIFT_MS + 5_000), None);
+    let report = apply_remote(&mut store, &mut mine, vec![skewed.clone()], NOW);
+    assert_eq!(report.skewed, vec![uuid(1)]);
+
+    // A plain tick is older than the skewed version: an edit stamped with it would lose.
+    assert!(clock().tick(NOW) < skewed.hlc);
+
+    let stamp = edit_hlc(&mut mine, Some(&skewed.hlc), NOW);
+
+    assert!(stamp > skewed.hlc);
+    assert_eq!(stamp.device, DeviceId([9; 16]), "stamped by this clock");
+    let edit = live(1, stamp, Some(skewed.hlc));
+    apply_local(&mut store, edit.clone());
+    let item = stored(&store, 1);
+    assert_eq!(item.current, edit);
+    assert_eq!(item.history, vec![skewed]);
+    assert!(!item.conflict);
+    // The clock itself was not dragged into the far future.
+    assert!(mine.last().wall_ms <= NOW);
+}
+
+#[test]
+fn edit_hlc_without_a_current_version_is_a_plain_tick() {
+    let mut clock_a = clock();
+    let mut clock_b = clock();
+    assert_eq!(edit_hlc(&mut clock_a, None, NOW), clock_b.tick(NOW));
+    assert_eq!(edit_hlc(&mut clock_a, None, NOW), clock_b.tick(NOW));
+}
+
+#[test]
+fn edit_hlc_of_an_ordinary_version_is_a_plain_tick() {
+    let mut clock_a = clock();
+    let mut clock_b = clock();
+    let current = hlc(NOW - 5_000, 3, 4);
+    assert_eq!(
+        edit_hlc(&mut clock_a, Some(&current), NOW),
+        clock_b.tick(NOW)
+    );
+}
+
+#[test]
+fn edit_hlc_goes_one_step_past_a_current_that_is_ahead_of_the_clock() {
+    let mut clock = clock();
+    let current = hlc(NOW + 1_000, 5, 4);
+
+    let stamp = edit_hlc(&mut clock, Some(&current), NOW);
+
+    assert_eq!(stamp, hlc(NOW + 1_000, 6, 9));
+    // Within the drift limit the clock follows, so later stamps stay above.
+    assert!(clock.tick(NOW) > stamp);
+}
+
+#[test]
+fn edit_hlc_rolls_over_to_the_next_millisecond_on_counter_overflow() {
+    let mut clock = clock();
+    let current = hlc(NOW + 1_000, u32::MAX, 4);
+
+    assert_eq!(
+        edit_hlc(&mut clock, Some(&current), NOW),
+        hlc(NOW + 1_001, 0, 9)
+    );
+}
+
+proptest! {
+    #[test]
+    fn edit_hlc_is_always_after_the_version_it_edits(
+        wall_ms in 0u64..u64::MAX,
+        counter in any::<u32>(),
+        device in any::<u8>(),
+        now_ms in any::<u64>(),
+    ) {
+        let current = hlc(wall_ms, counter, device);
+        let mut clock = clock();
+
+        let stamp = edit_hlc(&mut clock, Some(&current), now_ms);
+
+        prop_assert!(stamp > current);
+        prop_assert_eq!(stamp.device, DeviceId([9; 16]));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Convergence
 // ---------------------------------------------------------------------------
 
@@ -793,7 +970,8 @@ struct Draft {
 
 fn arb_draft() -> impl Strategy<Value = Draft> {
     (
-        0u8..3,
+        // Item 1 gets most of the versions, so that its history overflows more often than not.
+        prop_oneof![5 => Just(0u8), 1 => Just(1u8), 1 => Just(2u8)],
         1u64..40,
         0u32..3,
         1u8..4,
@@ -812,8 +990,8 @@ fn arb_draft() -> impl Strategy<Value = Draft> {
 
 /// Turns drafts into versions whose `prev_hlc` points at an earlier version of the same item:
 /// chains, forks (two versions following the same one: concurrent edits), tombstones in the
-/// middle of a chain, duplicated hlcs. Up to 60 versions over 3 items: enough to overflow the
-/// history of an item.
+/// middle of a chain, duplicated hlcs (some with different content). Up to 90 versions over 3
+/// items, most of them on the first: enough to overflow the history of an item.
 fn build(drafts: &[Draft]) -> Vec<EncryptedItem> {
     let mut versions: Vec<EncryptedItem> = Vec::new();
     for draft in drafts {
@@ -840,21 +1018,121 @@ fn build(drafts: &[Draft]) -> Vec<EncryptedItem> {
     versions
 }
 
-fn arb_scenario() -> impl Strategy<Value = (Vec<EncryptedItem>, Vec<EncryptedItem>)> {
-    prop::collection::vec(arb_draft(), 1..60)
-        .prop_map(|drafts| build(&drafts))
-        .prop_flat_map(|versions| {
-            (
-                Just(versions.clone()).prop_shuffle(),
-                Just(versions).prop_shuffle(),
-            )
-        })
+fn arb_versions() -> impl Strategy<Value = Vec<EncryptedItem>> {
+    prop::collection::vec(arb_draft(), 1..90).prop_map(|drafts| build(&drafts))
 }
 
-fn state(store: &MemoryStore, id: Uuid) -> Option<(EncryptedItem, Vec<EncryptedItem>, bool)> {
+/// The versions, and a second, differently shuffled copy of the same versions.
+fn arb_scenario() -> impl Strategy<Value = (Vec<EncryptedItem>, Vec<EncryptedItem>)> {
+    arb_versions().prop_flat_map(|versions| {
+        (
+            Just(versions.clone()).prop_shuffle(),
+            Just(versions).prop_shuffle(),
+        )
+    })
+}
+
+type State = (EncryptedItem, Vec<EncryptedItem>, bool);
+
+fn state(store: &MemoryStore, id: Uuid) -> Option<State> {
     store
         .get(&id)
         .map(|item| (item.current, item.history, item.conflict))
+}
+
+/// What the state of item `id` has to be once `delivered` has been merged, worked out from the
+/// set of versions alone, with none of the merge code: one version per hlc (the greater
+/// serialization when two differ), the newest `HISTORY_CAP + 1` of them, the last of which is
+/// current.
+fn expected(delivered: &[EncryptedItem], id: Uuid) -> Option<State> {
+    let json = |e: &EncryptedItem| serde_json::to_vec(e).unwrap();
+    let mut by_hlc: BTreeMap<Hlc, EncryptedItem> = BTreeMap::new();
+    for version in delivered.iter().filter(|v| v.id == id) {
+        match by_hlc.entry(version.hlc) {
+            Entry::Vacant(slot) => {
+                slot.insert(version.clone());
+            }
+            Entry::Occupied(mut slot) => {
+                if json(version) > json(slot.get()) {
+                    slot.insert(version.clone());
+                }
+            }
+        }
+    }
+    let mut newest_first = by_hlc.into_values().rev().take(HISTORY_CAP + 1);
+    let current = newest_first.next()?;
+    let history: Vec<EncryptedItem> = newest_first.rev().collect();
+    let conflict = history
+        .last()
+        .is_some_and(|newest| current.prev_hlc != Some(newest.hlc));
+    Some((current, history, conflict))
+}
+
+/// Every version a store holds: the current one and the history of each of its items.
+fn everything_in(store: &MemoryStore) -> Vec<EncryptedItem> {
+    (1..=3)
+        .filter_map(|n| store.get(&uuid(n)))
+        .flat_map(|item| std::iter::once(item.current).chain(item.history))
+        .collect()
+}
+
+#[test]
+fn the_generator_often_overflows_the_history() {
+    // The convergence properties are only worth something if the history cap is regularly
+    // exercised: at least 30% of the scenarios must carry more than 21 distinct versions of one
+    // item.
+    let strategy = arb_versions();
+    let mut runner = TestRunner::deterministic();
+    let total = 300;
+    let overflowing = (0..total)
+        .filter(|_| {
+            let versions = strategy.new_tree(&mut runner).unwrap().current();
+            (1..=3).any(|n| {
+                let mut distinct: Vec<Hlc> = versions
+                    .iter()
+                    .filter(|v| v.id == uuid(n))
+                    .map(|v| v.hlc)
+                    .collect();
+                distinct.sort();
+                distinct.dedup();
+                distinct.len() > HISTORY_CAP + 1
+            })
+        })
+        .count();
+
+    assert!(
+        overflowing * 10 >= total * 3,
+        "only {overflowing} of {total} scenarios overflow the history"
+    );
+}
+
+#[test]
+fn split_stores_converge_after_exchanging_their_state() {
+    // A long chain with a concurrent edit in the middle, cut in two: one store gets the odd
+    // positions, the other the even ones.
+    let mut versions = chain(24);
+    versions.push(live(1, hlc(21, 0, 2), Some(at(19))));
+    let (mut odd, mut even) = (Vec::new(), Vec::new());
+    for (i, v) in versions.iter().enumerate() {
+        let side = if i % 2 == 0 { &mut even } else { &mut odd };
+        side.push(v.clone());
+    }
+    let mut first = MemoryStore::new();
+    let mut second = MemoryStore::new();
+    remote(&mut first, odd);
+    remote(&mut second, even);
+    assert_ne!(state(&first, uuid(1)), state(&second, uuid(1)));
+
+    // Each side sends the other everything it holds.
+    let (from_first, from_second) = (everything_in(&first), everything_in(&second));
+    remote(&mut second, from_first);
+    remote(&mut first, from_second);
+
+    let mut whole = MemoryStore::new();
+    remote(&mut whole, versions);
+    assert_eq!(state(&first, uuid(1)), state(&second, uuid(1)));
+    assert_eq!(state(&first, uuid(1)), state(&whole, uuid(1)));
+    assert_eq!(stored(&whole, 1).history.len(), HISTORY_CAP);
 }
 
 proptest! {
@@ -871,25 +1149,30 @@ proptest! {
 
         for n in 1..=3u128 {
             let id = uuid(n);
-            let (a, b) = (state(&batch, id), state(&one_by_one, id));
-            prop_assert_eq!(&a, &b);
+            let want = expected(&first, id);
+            prop_assert_eq!(&state(&batch, id), &want);
+            prop_assert_eq!(&state(&one_by_one, id), &want);
+        }
+    }
 
-            let delivered: Vec<&EncryptedItem> = first.iter().filter(|v| v.id == id).collect();
-            let Some((current, history, conflict)) = a else {
-                prop_assert!(delivered.is_empty());
-                continue;
-            };
+    #[test]
+    fn split_stores_converge_by_exchanging_their_full_state((first, second) in arb_scenario()) {
+        // Half of the versions to one store, the other half to another, then each one sends the
+        // other everything it holds (current and history).
+        let cut = second.len() / 2;
+        let mut left = MemoryStore::new();
+        let mut right = MemoryStore::new();
+        apply_remote(&mut left, &mut clock(), second[..cut].to_vec(), NOW);
+        apply_remote(&mut right, &mut clock(), second[cut..].to_vec(), NOW);
+        let (from_left, from_right) = (everything_in(&left), everything_in(&right));
+        apply_remote(&mut right, &mut clock(), from_left, NOW);
+        apply_remote(&mut left, &mut clock(), from_right, NOW);
 
-            // Properties of the result, independent of the order of arrival.
-            let newest = delivered.iter().map(|v| v.hlc).max().unwrap();
-            prop_assert_eq!(current.hlc, newest);
-            prop_assert!(history.len() <= HISTORY_CAP);
-            prop_assert!(history.windows(2).all(|w| w[0].hlc < w[1].hlc));
-            prop_assert!(history.iter().all(|v| v.hlc < current.hlc));
-            prop_assert_eq!(
-                conflict,
-                history.last().is_some_and(|h| current.prev_hlc != Some(h.hlc))
-            );
+        for n in 1..=3u128 {
+            let id = uuid(n);
+            let want = expected(&first, id);
+            prop_assert_eq!(&state(&left, id), &want);
+            prop_assert_eq!(&state(&right, id), &want);
         }
     }
 

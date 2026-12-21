@@ -185,7 +185,7 @@ impl HlcClock {
 /// The `(wall_ms, counter)` that follows `(wall_ms, counter)`; on counter
 /// overflow, the next millisecond. At `(u64::MAX, u32::MAX)` there is no
 /// successor: the input is returned unchanged, so the result is never smaller.
-fn next_counter(wall_ms: u64, counter: u32) -> (u64, u32) {
+pub(crate) fn next_counter(wall_ms: u64, counter: u32) -> (u64, u32) {
     match (counter.checked_add(1), wall_ms.checked_add(1)) {
         (Some(counter), _) => (wall_ms, counter),
         (None, Some(wall_ms)) => (wall_ms, 0),
