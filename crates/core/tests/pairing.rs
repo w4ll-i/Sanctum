@@ -7,11 +7,13 @@ use proptest::prelude::*;
 use sanctum_core::account::{create_account, devlist_root, AccountBundle, UnlockedAccount};
 use sanctum_core::aead::seal;
 use sanctum_core::devices::{DeviceList, DeviceOp, SignedDeviceOp, MAX_NAME_CHARS};
-use sanctum_core::identity::{hybrid_encapsulate, DeviceIdentity, DevicePublic};
+use sanctum_core::identity::{
+    hybrid_encapsulate, DeviceIdentity, DevicePublic, HybridCiphertext, HybridSignature,
+};
 use sanctum_core::kdf::{hkdf32, KdfParams};
 use sanctum_core::pairing::{
-    create_offer, join, parse_offer, InviterAwaitingConfirm, JoinRequest, JoinerAwaitingWelcome,
-    PairingChallenge, PairingOffer, Welcome, OFFER_TTL_MS,
+    create_offer, join, parse_offer, InviterAwaitingConfirm, JoinRequest, JoinedAccount,
+    JoinerAwaitingConfirm, PairingChallenge, PairingOffer, Welcome, OFFER_TTL_MS,
 };
 use sanctum_core::sync::hlc::HlcClock;
 use sanctum_core::{CoreError, SecretKey32};
@@ -45,8 +47,13 @@ fn seeded(byte: u8) -> DeviceIdentity {
 }
 
 fn world() -> World {
-    let (bundle, acc) = create_account(PASSWORD, KdfParams::MIN).unwrap();
-    let root = devlist_root(PASSWORD, &bundle).unwrap();
+    world_with(PASSWORD)
+}
+
+/// The same, for an account with another master password.
+fn world_with(password: &str) -> World {
+    let (bundle, acc) = create_account(password, KdfParams::MIN).unwrap();
+    let root = devlist_root(password, &bundle).unwrap();
     let inviter = seeded(0x11);
     let mut clock = HlcClock::new(inviter.public().id());
     let (devices, _genesis) = DeviceList::genesis(
@@ -82,7 +89,7 @@ struct Handshake {
     request: JoinRequest,
     challenge: PairingChallenge,
     inviter_wait: InviterAwaitingConfirm,
-    joiner_wait: JoinerAwaitingWelcome,
+    joiner_wait: JoinerAwaitingConfirm,
 }
 
 fn handshake(w: &World, joiner: &DeviceIdentity, name: &str) -> Handshake {
@@ -91,7 +98,9 @@ fn handshake(w: &World, joiner: &DeviceIdentity, name: &str) -> Handshake {
     let offer = parse_offer(&offer.to_uri()).unwrap();
     let (request, joiner_state) = join(joiner, name, &offer, NOW + 1_000).unwrap();
     let (challenge, inviter_wait) = state.on_join(&wire(&request), NOW + 2_000).unwrap();
-    let joiner_wait = joiner_state.on_challenge(&wire(&challenge)).unwrap();
+    let joiner_wait = joiner_state
+        .on_challenge(&wire(&challenge), NOW + 3_000)
+        .unwrap();
     Handshake {
         offer,
         request,
@@ -99,6 +108,14 @@ fn handshake(w: &World, joiner: &DeviceIdentity, name: &str) -> Handshake {
         inviter_wait,
         joiner_wait,
     }
+}
+
+/// When the joiner receives the Welcome and its user types the password.
+const WELCOME_AT: u64 = NOW + 70_000;
+
+/// The joiner's user compares the codes, then types the master password.
+fn finish(wait: JoinerAwaitingConfirm, welcome: &Welcome) -> Result<JoinedAccount, CoreError> {
+    wait.confirm_sas().on_welcome(welcome, PASSWORD, WELCOME_AT)
 }
 
 /// The inviter's confirmation, with the data of `w`.
@@ -121,22 +138,46 @@ fn json<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
-/// `SHA-256(offer || joiner_public || inviter_public)`, each as compact JSON.
-fn ref_transcript(offer: &PairingOffer, joiner: &DevicePublic, inviter: &DevicePublic) -> [u8; 32] {
+/// The name behind its length in bytes (four big-endian bytes).
+fn ref_name(name: &str) -> Vec<u8> {
+    let mut field = (name.len() as u32).to_be_bytes().to_vec();
+    field.extend_from_slice(name.as_bytes());
+    field
+}
+
+/// `SHA-256(offer || joiner_public || name_len || name || inviter_public)`, the records as compact
+/// JSON.
+fn ref_transcript(
+    offer: &PairingOffer,
+    joiner: &DevicePublic,
+    name: &str,
+    inviter: &DevicePublic,
+) -> [u8; 32] {
     Sha256::new()
         .chain_update(json(offer))
         .chain_update(json(joiner))
+        .chain_update(ref_name(name))
         .chain_update(json(inviter))
         .finalize()
         .into()
 }
 
-/// `HMAC-SHA-256(token, "sanctum/v2/pair/join" || joiner_public)`.
-fn ref_mac(token: &[u8; 16], joiner: &DevicePublic) -> [u8; 32] {
+/// `HMAC-SHA-256(token, "sanctum/v2/pair/join" || joiner_public || name_len || name)`.
+fn ref_mac(token: &[u8; 16], joiner: &DevicePublic, name: &str) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(token).unwrap();
     mac.update(b"sanctum/v2/pair/join");
     mac.update(&json(joiner));
+    mac.update(&ref_name(name));
     mac.finalize().into_bytes().into()
+}
+
+/// What the inviter signs: `"sanctum/v2/pair/challenge" || transcript || x25519_eph || mlkem_ct`.
+fn ref_challenge_message(transcript: &[u8; 32], ct: &HybridCiphertext) -> Vec<u8> {
+    let mut message = b"sanctum/v2/pair/challenge".to_vec();
+    message.extend_from_slice(transcript);
+    message.extend_from_slice(&ct.x25519_eph);
+    message.extend_from_slice(&ct.mlkem768_ct);
+    message
 }
 
 /// The first four bytes of `HKDF(k, "sanctum/v2/pair/sas")`, big-endian, mod 10^6, six digits.
@@ -154,18 +195,26 @@ struct Reference {
     sas: String,
 }
 
+/// The challenge `inviter` makes for `request` when it holds `offer`.
 fn reference_challenge(
     offer: &PairingOffer,
     inviter: &DeviceIdentity,
     request: &JoinRequest,
 ) -> Reference {
     let inviter_public = inviter.public();
-    let transcript = ref_transcript(offer, &request.joiner, &inviter_public);
+    let transcript = ref_transcript(
+        offer,
+        &request.joiner,
+        &request.joiner_name,
+        &inviter_public,
+    );
     let (ct, k) = hybrid_encapsulate(&request.joiner, &transcript).unwrap();
+    let sig = inviter.sign(&ref_challenge_message(&transcript, &ct));
     Reference {
         challenge: PairingChallenge {
             inviter: inviter_public,
             ct,
+            sig,
         },
         welcome_key: hkdf32(k.expose(), b"sanctum/v2/pair/welcome"),
         transcript,
@@ -199,11 +248,13 @@ fn welcome_json(
 }
 
 /// The joiner, waiting for a Welcome from the reference inviter.
-fn reference_session(w: &World, joiner: &DeviceIdentity) -> (Reference, JoinerAwaitingWelcome) {
+fn reference_session(w: &World, joiner: &DeviceIdentity) -> (Reference, JoinerAwaitingConfirm) {
     let (offer, _unused_state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
     let (request, joiner_state) = join(joiner, "phone", &offer, NOW + 1_000).unwrap();
     let reference = reference_challenge(&offer, &w.inviter, &request);
-    let waiting = joiner_state.on_challenge(&reference.challenge).unwrap();
+    let waiting = joiner_state
+        .on_challenge(&reference.challenge, NOW + 3_000)
+        .unwrap();
     (reference, waiting)
 }
 
@@ -234,7 +285,7 @@ fn full_pairing_happy_path() {
     // The user compares them and confirms: the password was typed again, so `root` exists.
     let confirmed_at = NOW + 60_000;
     let welcome = confirm(&mut w, h.inviter_wait, confirmed_at).unwrap();
-    let joined = h.joiner_wait.on_welcome(&wire(&welcome)).unwrap();
+    let joined = finish(h.joiner_wait, &wire(&welcome)).unwrap();
 
     assert_eq!(joined.account_key, *w.acc.account_key());
     assert_eq!(joined.bundle, w.bundle);
@@ -300,7 +351,7 @@ fn sessions_are_independent() {
     // The Welcome of one session does not open in the other.
     let welcome_of_first = confirm(&mut w, first.inviter_wait, NOW + 10_000).unwrap();
     assert_eq!(
-        err_of(second.joiner_wait.on_welcome(&welcome_of_first)),
+        err_of(finish(second.joiner_wait, &welcome_of_first)),
         CoreError::Decrypt
     );
 }
@@ -533,7 +584,7 @@ fn expired_offer_rejected() {
     let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
     let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
     let (challenge, wait) = state.on_join(&request, NOW + 2).unwrap();
-    drop(joiner_state.on_challenge(&challenge).unwrap());
+    drop(joiner_state.on_challenge(&challenge, NOW + 3).unwrap());
     let ops_before = w.devices.ops().to_vec();
     assert_eq!(
         err_of(confirm(&mut w, wait, offer.expires_ms + 1)),
@@ -544,6 +595,34 @@ fn expired_offer_rejected() {
 }
 
 #[test]
+fn the_joiners_steps_expire_too() {
+    let mut w = world();
+    let joiner = seeded(0x22);
+    let expires = NOW + OFFER_TTL_MS;
+
+    // The challenge reaches the joiner too late.
+    let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    let (challenge, _wait) = state.on_join(&request, NOW + 2).unwrap();
+    assert_eq!(
+        err_of(joiner_state.on_challenge(&challenge, expires + 1)),
+        CoreError::PairingExpired
+    );
+
+    // The Welcome (made in time) reaches the joiner, or its user types the password, too late.
+    let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    let (challenge, wait) = state.on_join(&request, NOW + 2).unwrap();
+    let joiner_wait = joiner_state.on_challenge(&challenge, NOW + 3).unwrap();
+    let welcome = confirm(&mut w, wait, NOW + 4).unwrap();
+    let joiner_wait = joiner_wait.confirm_sas();
+    assert_eq!(
+        err_of(joiner_wait.on_welcome(&welcome, PASSWORD, expires + 1)),
+        CoreError::PairingExpired
+    );
+}
+
+#[test]
 fn the_offer_is_valid_until_its_expiry_included() {
     let mut w = world();
     let joiner = seeded(0x22);
@@ -551,9 +630,12 @@ fn the_offer_is_valid_until_its_expiry_included() {
     let last = offer.expires_ms;
     let (request, joiner_state) = join(&joiner, "phone", &offer, last).unwrap();
     let (challenge, wait) = state.on_join(&request, last).unwrap();
-    let joiner_wait = joiner_state.on_challenge(&challenge).unwrap();
+    let joiner_wait = joiner_state.on_challenge(&challenge, last).unwrap();
     let welcome = confirm(&mut w, wait, last).unwrap();
-    assert!(joiner_wait.on_welcome(&welcome).is_ok());
+    assert!(joiner_wait
+        .confirm_sas()
+        .on_welcome(&welcome, PASSWORD, last)
+        .is_ok());
 }
 
 #[test]
@@ -573,7 +655,10 @@ fn join_request_carries_the_documented_mac() {
     let h = handshake(&w, &joiner, "phone");
     assert_eq!(h.request.joiner, joiner.public());
     assert_eq!(h.request.joiner_name, "phone");
-    assert_eq!(h.request.mac, ref_mac(&h.offer.token, &joiner.public()));
+    assert_eq!(
+        h.request.mac,
+        ref_mac(&h.offer.token, &joiner.public(), "phone")
+    );
 }
 
 #[test]
@@ -633,24 +718,25 @@ fn substituted_inviter_rejected() {
     let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
     let (real, _wait) = state.on_join(&request, NOW + 2).unwrap();
 
-    // The key is the real challenge's, the identity is not the one of the QR code.
+    // The key exchange and signature are the real challenge's, the identity is not the one of
+    // the QR code.
     let mallory = seeded(0x66);
     assert_ne!(mallory.public().fingerprint(), offer.inviter_fp);
     let substituted = PairingChallenge {
         inviter: mallory.public(),
-        ct: real.ct.clone(),
+        ..real.clone()
     };
     assert_eq!(
-        err_of(joiner_state.on_challenge(&substituted)),
+        err_of(joiner_state.on_challenge(&substituted, NOW + 3)),
         CoreError::PairingMismatch
     );
 
-    // A whole challenge made by Mallory for this joiner: same outcome.
+    // A whole challenge made, and correctly signed, by Mallory for this joiner: same outcome.
     let (offer, _state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
     let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
     let forged = reference_challenge(&offer, &mallory, &request).challenge;
     assert_eq!(
-        err_of(joiner_state.on_challenge(&forged)),
+        err_of(joiner_state.on_challenge(&forged, NOW + 3)),
         CoreError::PairingMismatch
     );
 }
@@ -664,46 +750,166 @@ fn an_invalid_inviter_record_is_malformed() {
     let (mut challenge, _wait) = state.on_join(&request, NOW + 2).unwrap();
     challenge.inviter.mldsa65_vk.pop();
     assert!(matches!(
-        err_of(joiner_state.on_challenge(&challenge)),
+        err_of(joiner_state.on_challenge(&challenge, NOW + 3)),
         CoreError::Malformed(_)
     ));
 }
 
+/// The attack of the review: somebody who holds the QR code (a camera, a shoulder, or a man in
+/// the middle who drops the joiner's request) has the token and the inviter's public record.
+/// They compute the transcript correctly, make a key exchange with the real joiner and a
+/// Welcome of their own, and hope the joiner accepts the challenge, so that the two screens can
+/// be made to show the same code.
 #[test]
-fn a_tampered_challenge_is_caught_by_the_sas_and_the_welcome() {
-    let mut w = world();
+fn forged_challenge_by_qr_holder_rejected() {
+    let w = world();
     let joiner = seeded(0x22);
-    let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let mallory = seeded(0x66);
+    let (offer, inviter_state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let offer = parse_offer(&offer.to_uri()).unwrap(); // Mallory holds the QR code.
     let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
-    let (challenge, wait) = state.on_join(&request, NOW + 2).unwrap();
 
-    // A man in the middle swaps the key exchange for one of its own (it can: the public key is
-    // public), keeping the real inviter's record, so the fingerprint check passes.
-    let (ct, _k) = hybrid_encapsulate(&request.joiner, b"mallory").unwrap();
-    let tampered = PairingChallenge {
-        inviter: challenge.inviter.clone(),
-        ct,
+    // What Mallory can do: everything but sign as the inviter.
+    let inviter_public = w.inviter.public(); // copied from the network
+    let transcript = ref_transcript(
+        &offer,
+        &request.joiner,
+        &request.joiner_name,
+        &inviter_public,
+    );
+    let (ct, k) = hybrid_encapsulate(&request.joiner, &transcript).unwrap();
+    let message = ref_challenge_message(&transcript, &ct);
+    let fake_welcome = Welcome {
+        sealed: seal(
+            &hkdf32(k.expose(), b"sanctum/v2/pair/welcome"),
+            b"{\"not\":\"a real welcome\"}",
+            &transcript,
+        ),
     };
-    let joiner_wait = joiner_state.on_challenge(&tampered).unwrap();
-    // The two screens disagree (a chance of 1 in 10^6 that they do not)...
-    assert_ne!(wait.sas(), joiner_wait.sas());
-    // ...and whatever the inviter confirms anyway, the joiner cannot open the Welcome.
-    let welcome = confirm(&mut w, wait, NOW + 10_000).unwrap();
-    assert_eq!(err_of(joiner_wait.on_welcome(&welcome)), CoreError::Decrypt);
+    drop(fake_welcome);
+
+    // A genuine signature of the inviter, but for another request: Mallory sent the inviter its
+    // own request (it has the token), and got this challenge for it.
+    let (genuine_for_mallory, _wait) = {
+        let (mallory_request, _) = join(&mallory, "mallory", &offer, NOW + 1).unwrap();
+        inviter_state.on_join(&mallory_request, NOW + 2).unwrap()
+    };
+    // Mallory's own signature of the right message, and one half of each.
+    let signed_by_mallory = mallory.sign(&message);
+    let signed_by_inviter_elsewhere = genuine_for_mallory.sig.clone();
+    let signed_by_inviter_here = w.inviter.sign(&message); // what only the inviter can make
+    let sigs = [
+        (
+            "no signature",
+            HybridSignature {
+                ed25519: vec![],
+                mldsa65: vec![],
+            },
+        ),
+        (
+            "zeroes",
+            HybridSignature {
+                ed25519: vec![0; 64],
+                mldsa65: vec![0; 3309],
+            },
+        ),
+        ("mallory's key", signed_by_mallory.clone()),
+        (
+            "the inviter's, for another request",
+            signed_by_inviter_elsewhere,
+        ),
+        (
+            "ed25519 of the inviter, ml-dsa of mallory",
+            HybridSignature {
+                ed25519: signed_by_inviter_here.ed25519.clone(),
+                mldsa65: signed_by_mallory.mldsa65.clone(),
+            },
+        ),
+        (
+            "ed25519 of mallory, ml-dsa of the inviter",
+            HybridSignature {
+                ed25519: signed_by_mallory.ed25519,
+                mldsa65: signed_by_inviter_here.mldsa65.clone(),
+            },
+        ),
+    ];
+    // Each attempt is a new session (a state is used once).
+    for (what, sig) in sigs {
+        let (offer, _state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+        let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+        let transcript = ref_transcript(
+            &offer,
+            &request.joiner,
+            &request.joiner_name,
+            &inviter_public,
+        );
+        let (ct, _k) = hybrid_encapsulate(&request.joiner, &transcript).unwrap();
+        let forged = PairingChallenge {
+            inviter: inviter_public.clone(),
+            ct,
+            sig,
+        };
+        assert_eq!(
+            err_of(joiner_state.on_challenge(&forged, NOW + 3)),
+            CoreError::PairingMismatch,
+            "{what}"
+        );
+    }
+
+    // The genuine challenge that the inviter made for Mallory's request does not work on the
+    // real joiner either, however it is dressed up.
+    assert_eq!(
+        err_of(joiner_state.on_challenge(&genuine_for_mallory, NOW + 3)),
+        CoreError::PairingMismatch
+    );
 }
 
 #[test]
-fn a_flipped_ml_kem_ciphertext_is_caught_too() {
-    let mut w = world();
-    let joiner = seeded(0x22);
+fn a_challenge_for_another_request_is_rejected() {
+    // The same inviter, the same offer, two joiners: the second to ask gets a challenge that
+    // verifies for it only.
+    let w = world();
     let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
-    let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
-    let (mut challenge, wait) = state.on_join(&request, NOW + 2).unwrap();
-    challenge.ct.mlkem768_ct[0] ^= 1;
-    let joiner_wait = joiner_state.on_challenge(&challenge).unwrap();
-    assert_ne!(wait.sas(), joiner_wait.sas());
-    let welcome = confirm(&mut w, wait, NOW + 10_000).unwrap();
-    assert_eq!(err_of(joiner_wait.on_welcome(&welcome)), CoreError::Decrypt);
+    let (_request_a, state_a) = join(&seeded(0x22), "phone", &offer, NOW + 1).unwrap();
+    let (request_b, state_b) = join(&seeded(0x23), "phone", &offer, NOW + 1).unwrap();
+    let challenge_b = reference_challenge(&offer, &w.inviter, &request_b).challenge;
+    drop(state);
+    assert_eq!(
+        err_of(state_a.on_challenge(&challenge_b, NOW + 3)),
+        CoreError::PairingMismatch
+    );
+    assert!(state_b.on_challenge(&challenge_b, NOW + 3).is_ok());
+}
+
+#[test]
+fn a_tampered_key_exchange_is_rejected_before_any_code_is_shown() {
+    let w = world();
+    let joiner = seeded(0x22);
+    type Tamper = fn(&mut PairingChallenge);
+    let tampers: [(&str, Tamper); 4] = [
+        // A man in the middle swaps the key exchange for one of its own.
+        ("swapped key exchange", |c| {
+            c.ct = hybrid_encapsulate(&seeded(0x22).public(), b"mallory")
+                .unwrap()
+                .0;
+        }),
+        ("flipped ml-kem byte", |c| c.ct.mlkem768_ct[0] ^= 1),
+        ("flipped x25519 byte", |c| c.ct.x25519_eph[0] ^= 1),
+        ("truncated ml-kem ciphertext", |c| {
+            c.ct.mlkem768_ct.pop();
+        }),
+    ];
+    for (what, tamper) in tampers {
+        let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+        let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+        let (mut challenge, _wait) = state.on_join(&request, NOW + 2).unwrap();
+        tamper(&mut challenge);
+        assert_eq!(
+            err_of(joiner_state.on_challenge(&challenge, NOW + 3)),
+            CoreError::PairingMismatch,
+            "{what}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -821,7 +1027,7 @@ fn an_invalid_joiner_record_is_malformed() {
         let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
         let mut broken = request.clone();
         break_it(&mut broken.joiner);
-        broken.mac = ref_mac(&offer.token, &broken.joiner);
+        broken.mac = ref_mac(&offer.token, &broken.joiner, &broken.joiner_name);
         assert!(
             matches!(
                 err_of(state.on_join(&broken, NOW + 2)),
@@ -891,7 +1097,7 @@ fn confirm_refuses_data_of_another_account() {
     let (offer, state) = create_offer(&w.inviter, ADDR, other_account, NOW);
     let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
     let (challenge, wait) = state.on_join(&request, NOW + 2).unwrap();
-    drop(joiner_state.on_challenge(&challenge).unwrap());
+    drop(joiner_state.on_challenge(&challenge, NOW + 3).unwrap());
     let before = w.devices.ops().to_vec();
     assert_eq!(
         err_of(confirm(&mut w, wait, NOW + 10_000)),
@@ -936,7 +1142,7 @@ fn a_welcome_in_the_documented_format_is_accepted() {
         &w.root.public(),
         &ops,
     );
-    let joined = waiting.on_welcome(&reference.welcome(&plaintext)).unwrap();
+    let joined = finish(waiting, &reference.welcome(&plaintext)).unwrap();
     assert_eq!(joined.account_key, *w.acc.account_key());
     assert_eq!(joined.device_ops, ops);
     assert_eq!(joined.list_id, w.devices.list_id());
@@ -944,17 +1150,15 @@ fn a_welcome_in_the_documented_format_is_accepted() {
 
 #[test]
 fn the_sas_is_the_documented_one_for_many_sessions() {
+    // (That a code keeps its leading zeros is checked, deterministically, in the unit tests.)
     let w = world();
     let joiner = seeded(0x22);
-    let mut leading_zero = false;
-    for _ in 0..300 {
+    for _ in 0..40 {
         let (reference, waiting) = reference_session(&w, &joiner);
         let sas = waiting.sas();
         assert_eq!(sas, reference.sas);
         assert_eq!(sas.len(), 6, "{sas}");
-        leading_zero |= sas.starts_with('0');
     }
-    assert!(leading_zero, "no leading zero in 300 codes (p < 1e-13)");
 }
 
 #[test]
@@ -973,7 +1177,7 @@ fn a_welcome_for_another_account_is_a_mismatch() {
         &ops,
     );
     assert_eq!(
-        err_of(waiting.on_welcome(&reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -997,7 +1201,7 @@ fn a_welcome_for_a_consistent_other_account_is_a_mismatch() {
     );
     let (reference, waiting) = reference_session(&w, &joiner);
     assert_eq!(
-        err_of(waiting.on_welcome(&reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1018,7 +1222,7 @@ fn a_welcome_whose_list_does_not_authorize_the_joiner_is_a_mismatch() {
         &without,
     );
     assert_eq!(
-        err_of(waiting.on_welcome(&reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1039,7 +1243,7 @@ fn a_welcome_for_another_list_or_root_is_a_mismatch() {
         &ops,
     );
     assert_eq!(
-        err_of(waiting.on_welcome(&reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&plaintext))),
         CoreError::PairingMismatch
     );
 
@@ -1053,7 +1257,7 @@ fn a_welcome_for_another_list_or_root_is_a_mismatch() {
         &ops,
     );
     assert_eq!(
-        err_of(waiting.on_welcome(&reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1076,7 +1280,7 @@ fn a_welcome_that_is_not_sealed_for_this_session_is_rejected() {
     let welcome = Welcome {
         sealed: seal(&reference.welcome_key, &json(&plaintext), &[0u8; 32]),
     };
-    assert_eq!(err_of(waiting.on_welcome(&welcome)), CoreError::Decrypt);
+    assert_eq!(err_of(finish(waiting, &welcome)), CoreError::Decrypt);
 
     // Sealed under another key.
     let (reference, waiting) = reference_session(&w, &joiner);
@@ -1087,21 +1291,24 @@ fn a_welcome_that_is_not_sealed_for_this_session_is_rejected() {
             &reference.transcript,
         ),
     };
-    assert_eq!(err_of(waiting.on_welcome(&welcome)), CoreError::Decrypt);
+    assert_eq!(err_of(finish(waiting, &welcome)), CoreError::Decrypt);
 
     // Altered after sealing.
     let (reference, waiting) = reference_session(&w, &joiner);
     let mut welcome = reference.welcome(&plaintext);
     let middle = welcome.sealed.len() / 2;
     welcome.sealed[middle] ^= 1;
-    assert_eq!(err_of(waiting.on_welcome(&welcome)), CoreError::Decrypt);
+    assert_eq!(err_of(finish(waiting, &welcome)), CoreError::Decrypt);
 
     // Not even an envelope.
     let (_reference, waiting) = reference_session(&w, &joiner);
     assert!(matches!(
-        err_of(waiting.on_welcome(&Welcome {
-            sealed: vec![1, 2, 3]
-        })),
+        err_of(finish(
+            waiting,
+            &Welcome {
+                sealed: vec![1, 2, 3]
+            }
+        )),
         CoreError::Malformed(_)
     ));
 }
@@ -1119,7 +1326,7 @@ fn an_authenticated_welcome_with_the_wrong_content_is_malformed() {
         let (reference, waiting) = reference_session(&w, &joiner);
         assert!(
             matches!(
-                err_of(waiting.on_welcome(&reference.welcome(&content))),
+                err_of(finish(waiting, &reference.welcome(&content))),
                 CoreError::Malformed(_)
             ),
             "{content}"
@@ -1138,9 +1345,487 @@ fn an_authenticated_welcome_with_the_wrong_content_is_malformed() {
     plaintext["account_key"] = URL_SAFE_NO_PAD.encode([1u8; 31]).into();
     let (reference, waiting) = reference_session(&w, &joiner);
     assert!(matches!(
-        err_of(waiting.on_welcome(&reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&plaintext))),
         CoreError::Malformed(_)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// The master password, as the joiner checks the Welcome with it
+// ---------------------------------------------------------------------------
+
+/// A Welcome in the documented format with `bundle`, `key`, `root` and `ops`, made by the
+/// inviter of `w` (whose key the QR code pins) for a session with `joiner`.
+fn welcome_of(
+    w: &World,
+    joiner: &DeviceIdentity,
+    bundle: &AccountBundle,
+    key: &SecretKey32,
+    list_id: [u8; 16],
+    root: &DevicePublic,
+    ops: &[SignedDeviceOp],
+) -> (Welcome, JoinerAwaitingConfirm) {
+    let (reference, waiting) = reference_session(w, joiner);
+    let plaintext = welcome_json(bundle, key, list_id, root, ops);
+    (reference.welcome(&plaintext), waiting)
+}
+
+#[test]
+fn phishing_offer_vault_rejected_by_password_check() {
+    // The QR code is an attacker's: their own device, their own account, their own password.
+    // Everything the protocol authenticates is genuine (the signature is the inviter's, the SAS
+    // is equal on both screens, the Welcome opens), and the account is not the user's.
+    let mut evil = world_with("the attacker's password");
+    let joiner = seeded(0x22);
+    let h = handshake(&evil, &joiner, "phone");
+    assert_eq!(h.inviter_wait.sas(), h.joiner_wait.sas());
+    let welcome = confirm(&mut evil, h.inviter_wait, NOW + 10_000).unwrap();
+    // The user types their own password (not the attacker's).
+    assert_eq!(
+        err_of(finish(h.joiner_wait, &welcome)),
+        CoreError::WrongPassword
+    );
+
+    // The same Welcome is accepted with the password it was made for (so the rejection above
+    // is about the password and nothing else).
+    let mut evil = world_with("the attacker's password");
+    let h = handshake(&evil, &seeded(0x22), "phone");
+    let welcome = confirm(&mut evil, h.inviter_wait, NOW + 10_000).unwrap();
+    let joined = h
+        .joiner_wait
+        .confirm_sas()
+        .on_welcome(&welcome, "the attacker's password", WELCOME_AT)
+        .unwrap();
+    assert_eq!(joined.account_key, *evil.acc.account_key());
+}
+
+#[test]
+fn a_welcome_with_the_users_bundle_but_another_key_or_root_is_a_mismatch() {
+    // A phishing inviter that serves the user's public bundle (it is on the server), and the
+    // user's public device list and root, or a list and root of its own. The bundle is the
+    // user's, so the user's password unlocks it: what the Welcome says next to the bundle must
+    // agree with it.
+    let mut user = world();
+    let joiner = seeded(0x22);
+    let user_ops = ops_authorizing(&mut user, &joiner.public());
+
+    // Control: the user's bundle, key, root and list.
+    let (welcome, waiting) = welcome_of(
+        &user,
+        &joiner,
+        &user.bundle,
+        user.acc.account_key(),
+        user.devices.list_id(),
+        &user.root.public(),
+        &user_ops,
+    );
+    assert!(finish(waiting, &welcome).is_ok());
+
+    // Only the key is not the user's (the attacker does not have it): the bundle and the list
+    // are public and right, the password unlocks the bundle to another key.
+    let (welcome, waiting) = welcome_of(
+        &user,
+        &joiner,
+        &user.bundle,
+        &SecretKey32::from_bytes([0x5A; 32]),
+        user.devices.list_id(),
+        &user.root.public(),
+        &user_ops,
+    );
+    assert_eq!(
+        err_of(finish(waiting, &welcome)),
+        CoreError::PairingMismatch
+    );
+
+    // Only the root (and the list it signs) is not the user's: an attacker that even had the
+    // key. Both devices are authorized in it, the account is the right one, the key is right.
+    let attacker_root = seeded(0x77);
+    let mut clock = HlcClock::new(joiner.public().id());
+    let (mut list, _) = DeviceList::genesis(
+        &attacker_root,
+        user.bundle.account_id,
+        user.inviter.public(),
+        "inviter",
+        clock.tick(NOW),
+    )
+    .unwrap();
+    list.add(
+        &attacker_root,
+        joiner.public(),
+        "phone",
+        clock.tick(NOW + 1),
+    )
+    .unwrap();
+    assert!(list.is_authorized(&joiner.public().id()));
+    assert!(list.is_authorized(&user.inviter.public().id()));
+    let (welcome, waiting) = welcome_of(
+        &user,
+        &joiner,
+        &user.bundle,
+        user.acc.account_key(),
+        list.list_id(),
+        &attacker_root.public(),
+        list.ops(),
+    );
+    assert_eq!(
+        err_of(finish(waiting, &welcome)),
+        CoreError::PairingMismatch
+    );
+}
+
+#[test]
+fn a_wrong_password_is_wrong_password() {
+    let mut w = world();
+    let h = handshake(&w, &seeded(0x22), "phone");
+    let welcome = confirm(&mut w, h.inviter_wait, NOW + 10_000).unwrap();
+    let waiting = h.joiner_wait.confirm_sas();
+    assert_eq!(
+        err_of(waiting.on_welcome(&welcome, "not my password", WELCOME_AT)),
+        CoreError::WrongPassword
+    );
+}
+
+#[test]
+fn the_bundles_kdf_parameters_are_checked_before_deriving_anything() {
+    let mut w = world();
+    let joiner = seeded(0x22);
+    let ops = ops_authorizing(&mut w, &joiner.public());
+    for (what, kdf) in [
+        (
+            "weaker than the floor",
+            KdfParams {
+                t: 1,
+                ..KdfParams::MIN
+            },
+        ),
+        (
+            "less memory than the floor",
+            KdfParams {
+                m_kib: 1024,
+                ..KdfParams::MIN
+            },
+        ),
+        (
+            "no lanes",
+            KdfParams {
+                p: 0,
+                ..KdfParams::MIN
+            },
+        ),
+        (
+            "memory above the ceiling",
+            KdfParams {
+                m_kib: u32::MAX,
+                ..KdfParams::MIN
+            },
+        ),
+        (
+            "passes above the ceiling",
+            KdfParams {
+                t: u32::MAX,
+                ..KdfParams::MIN
+            },
+        ),
+    ] {
+        let mut bundle = w.bundle.clone();
+        bundle.kdf = kdf;
+        let (welcome, waiting) = welcome_of(
+            &w,
+            &joiner,
+            &bundle,
+            w.acc.account_key(),
+            w.devices.list_id(),
+            &w.root.public(),
+            &ops,
+        );
+        assert_eq!(
+            err_of(finish(waiting, &welcome)),
+            CoreError::WeakKdfParams,
+            "{what}"
+        );
+    }
+
+    // And before anything that costs more than a comparison: a list that authorizes nobody does
+    // not get to be the reason for the refusal.
+    let mut bundle = w.bundle.clone();
+    bundle.kdf.t = 1;
+    let (welcome, waiting) = welcome_of(
+        &w,
+        &joiner,
+        &bundle,
+        w.acc.account_key(),
+        w.devices.list_id(),
+        &w.root.public(),
+        &[],
+    );
+    assert_eq!(
+        err_of(finish(waiting, &welcome)),
+        CoreError::WeakKdfParams,
+        "an empty list"
+    );
+}
+
+#[test]
+fn a_welcome_whose_list_does_not_authorize_the_inviter_is_a_mismatch() {
+    // The list authorizes the joiner, but the device that made the QR code is not in it.
+    let w = world();
+    let joiner = seeded(0x22);
+    let mut clock = HlcClock::new(joiner.public().id());
+    let (list, _) = DeviceList::genesis(
+        &w.root,
+        w.bundle.account_id,
+        joiner.public(),
+        "phone",
+        clock.tick(NOW),
+    )
+    .unwrap();
+    assert!(list.is_authorized(&joiner.public().id()));
+    assert!(!list.is_authorized(&w.inviter.public().id()));
+    let (welcome, waiting) = welcome_of(
+        &w,
+        &joiner,
+        &w.bundle,
+        w.acc.account_key(),
+        list.list_id(),
+        &w.root.public(),
+        list.ops(),
+    );
+    assert_eq!(
+        err_of(finish(waiting, &welcome)),
+        CoreError::PairingMismatch
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn renamed_joiner_detected() {
+    let w = world();
+    let joiner = seeded(0x22);
+
+    // Somebody on the path changes the name of the request: the MAC no longer matches.
+    let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let (mut request, _) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    request.joiner_name = "Léa's phone".to_owned();
+    assert_eq!(
+        err_of(state.on_join(&request, NOW + 2)),
+        CoreError::PairingMismatch
+    );
+
+    // Somebody who holds the QR code can make a request with another name and a good MAC, and
+    // the inviter answers it; the joiner, who asked as "phone", rejects that answer: its
+    // transcript has its own name.
+    let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    let renamed = JoinRequest {
+        joiner_name: "tablet".to_owned(),
+        mac: ref_mac(&offer.token, &request.joiner, "tablet"),
+        ..request
+    };
+    let (challenge, _wait) = state.on_join(&renamed, NOW + 2).unwrap();
+    assert_eq!(
+        err_of(joiner_state.on_challenge(&challenge, NOW + 3)),
+        CoreError::PairingMismatch
+    );
+
+    // The name of the request is the one of the Add.
+    let mut w = w;
+    let h = handshake(&w, &joiner, "phone");
+    assert_eq!(h.request.joiner_name, "phone");
+    confirm(&mut w, h.inviter_wait, NOW + 10_000).unwrap();
+    assert!(w
+        .devices
+        .active()
+        .iter()
+        .any(|(public, name)| public.id() == joiner.public().id() && name == "phone"));
+}
+
+#[test]
+fn bad_names_are_refused_on_both_sides() {
+    let w = world();
+    let joiner = seeded(0x22);
+    let bidi = ('\u{202A}'..='\u{202E}')
+        .chain('\u{2066}'..='\u{2069}')
+        .chain(['\u{200E}', '\u{200F}'])
+        .map(|c| format!("phone{c}")); // e.g. "phone" and a right-to-left override
+    let bad: Vec<String> = [
+        "",
+        "ph\none",
+        "phone\r",
+        "\tphone",
+        "ph\u{0}one",
+        "phone\u{7f}",
+        "phone\u{85}",
+        "phone\u{9b}",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(bidi)
+    .collect();
+    let (offer, _state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let (request, _) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    for name in &bad {
+        assert!(
+            matches!(
+                err_of(join(&joiner, name, &offer, NOW + 1)),
+                CoreError::Malformed(_)
+            ),
+            "join {name:?}"
+        );
+        // A request that a hostile joiner makes by hand, with a good MAC.
+        let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+        let hand_made = JoinRequest {
+            joiner_name: name.clone(),
+            mac: ref_mac(&offer.token, &request.joiner, name),
+            ..request.clone()
+        };
+        assert!(
+            matches!(
+                err_of(state.on_join(&hand_made, NOW + 2)),
+                CoreError::Malformed(_)
+            ),
+            "on_join {name:?}"
+        );
+    }
+    // Ordinary names, with accents, emoji, spaces and punctuation, are fine.
+    for name in ["Léa's phone", "Bureau 📱", "x", "PC (travail) - 2"] {
+        assert!(join(&joiner, name, &offer, NOW + 1).is_ok(), "{name:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The offer is bound into the session
+// ---------------------------------------------------------------------------
+
+type Change = fn(&mut PairingOffer);
+
+/// One change per field of the offer.
+fn offer_changes() -> [(&'static str, Change); 6] {
+    [
+        ("addr", |o| o.addr.push('x')),
+        ("expires_ms", |o| o.expires_ms += 1),
+        ("token", |o| o.token[0] ^= 1),
+        ("account_id", |o| o.account_id = Uuid::from_u128(9)),
+        ("inviter_fp", |o| o.inviter_fp[0] ^= 1),
+        ("v", |o| o.v = 3),
+    ]
+}
+
+#[test]
+fn every_field_of_the_offer_is_in_the_transcript() {
+    // The inviter (here a stand-in that holds the true key) answers for an offer that differs
+    // from the joiner's in one field: the signature is over another transcript.
+    let w = world();
+    let joiner = seeded(0x22);
+
+    // Control: no change, accepted.
+    let (offer, _state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    let challenge = reference_challenge(&offer, &w.inviter, &request).challenge;
+    assert!(joiner_state.on_challenge(&challenge, NOW + 3).is_ok());
+
+    for (field, change) in offer_changes() {
+        let (offer, _state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+        let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+        let mut altered = offer.clone();
+        change(&mut altered);
+        assert_ne!(altered, offer, "{field}");
+        let challenge = reference_challenge(&altered, &w.inviter, &request).challenge;
+        assert_eq!(
+            err_of(joiner_state.on_challenge(&challenge, NOW + 3)),
+            CoreError::PairingMismatch,
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn an_offer_altered_on_the_joiners_side_fails_somewhere() {
+    // The joiner scanned something else than the inviter showed. Whatever the field, the
+    // exchange does not complete.
+    let w = world();
+    let joiner = seeded(0x22);
+    for (field, change) in offer_changes() {
+        let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+        let mut altered = offer.clone();
+        change(&mut altered);
+
+        let outcome = (|| -> Result<(), CoreError> {
+            let (request, joiner_state) = join(&joiner, "phone", &altered, NOW + 1)?;
+            let (challenge, _wait) = state.on_join(&request, NOW + 2)?;
+            joiner_state.on_challenge(&challenge, NOW + 3)?;
+            Ok(())
+        })();
+        let expected = match field {
+            // The joiner's own check of the version.
+            "v" => CoreError::Malformed("unsupported pairing offer version".into()),
+            // The inviter's check of the MAC.
+            "token" => CoreError::PairingMismatch,
+            // The joiner's check of the signature, or of the pinned fingerprint.
+            _ => CoreError::PairingMismatch,
+        };
+        assert_eq!(outcome, Err(expected), "{field}");
+    }
+}
+
+#[test]
+fn parse_offer_rejects_unknown_fields() {
+    let mut value = offer_value();
+    value["extra"] = 1.into();
+    assert_malformed(parse_offer(&uri_of(&value.to_string())), "an extra field");
+    let mut value = offer_value();
+    value["V"] = 2.into();
+    assert_malformed(
+        parse_offer(&uri_of(&value.to_string())),
+        "a field in another case",
+    );
+    // Control: the offer itself.
+    assert!(parse_offer(&uri_of(&offer_value().to_string())).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// The token is a secret
+// ---------------------------------------------------------------------------
+
+#[test]
+fn debug_never_shows_the_token() {
+    let w = world();
+    let joiner = seeded(0x22);
+    let (offer, inviter_state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+    let token_text = URL_SAFE_NO_PAD.encode(offer.token);
+    let token_array = format!("{:?}", offer.token);
+    let token_hex: String = offer.token.iter().map(|b| format!("{b:02x}")).collect();
+    let check = |what: &str, text: String| {
+        for secret in [&token_text, &token_array, &token_hex] {
+            assert!(!text.contains(secret.as_str()), "{what}: {text}");
+        }
+    };
+
+    let shown = format!("{offer:?}");
+    assert!(shown.contains("***") && shown.contains(ADDR), "{shown}");
+    check("offer", shown);
+    check("offer, pretty", format!("{offer:#?}"));
+    check("inviter state", format!("{inviter_state:?}"));
+    check("inviter state, pretty", format!("{inviter_state:#?}"));
+
+    let (request, joiner_state) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
+    check("joiner state", format!("{joiner_state:?}"));
+    check("joiner state, pretty", format!("{joiner_state:#?}"));
+    let (challenge, inviter_wait) = inviter_state.on_join(&request, NOW + 2).unwrap();
+    check("inviter awaiting confirm", format!("{inviter_wait:?}"));
+    let joiner_wait = joiner_state.on_challenge(&challenge, NOW + 3).unwrap();
+    check("joiner awaiting confirm", format!("{joiner_wait:?}"));
+    let joiner_wait = joiner_wait.confirm_sas();
+    check("joiner awaiting welcome", format!("{joiner_wait:?}"));
+    // Nor the code, nor the keys.
+    let sas = inviter_wait.sas();
+    for text in [format!("{inviter_wait:?}"), format!("{joiner_wait:?}")] {
+        assert!(!text.contains(&sas), "{text}");
+    }
+    // The offer is still an offer (clone, compare, serialize).
+    assert_eq!(offer.clone(), offer);
 }
 
 // ---------------------------------------------------------------------------
