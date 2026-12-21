@@ -248,15 +248,14 @@ tests/vectors/core-vectors.json vecteurs générés par le natif, vérifiés par
   - `pub fn encrypt_item(account_key: &SecretKey32, item: &Item, hlc: Hlc, prev_hlc: Option<Hlc>) -> Result<EncryptedItem, CoreError>`
   - `pub fn tombstone(id: Uuid, hlc: Hlc, prev_hlc: Option<Hlc>) -> EncryptedItem` (`blob` et `wrapped_item_key` vides, `deleted = true`)
   - `pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item, CoreError>`
-  - `pub fn rewrap_item_key(old: &SecretKey32, new: &SecretKey32, e: &EncryptedItem) -> Result<EncryptedItem, CoreError>`
-    (ne touche ni à `blob`, ni à `hlc`)
+  - `pub fn reencrypt_item(old: &SecretKey32, new: &SecretKey32, e: &EncryptedItem, new_hlc: Hlc) -> Result<EncryptedItem, CoreError>` (révisé en Task 8 : une rotation produit une nouvelle version, nouvelle clé d'élément, `prev_hlc = Some(e.hlc)` ; `rewrap_item_key` supprimé)
   - AAD : `b"sanctum/v2/item" || id || hlc_encodé` pour le blob, `b"sanctum/v2/itemkey" || id` pour la clé.
     Lier le blob au `hlc` empêche de rejouer une ancienne version sous un nouvel horodatage.
 
 - [ ] **Step 1: Tests qui échouent :**
   - `roundtrip_each_kind` : un élément de chaque `ItemKind`.
   - `blob_swapped_between_items_fails` / `blob_replayed_with_new_hlc_fails`.
-  - `rewrap_then_decrypt_with_new_key`.
+  - `reencrypt_then_decrypt_with_new_key`.
   - `tombstone_has_no_content`.
   - `oversized_custom_icon_rejected`.
   - `decrypt_5000_items_fast` (`#[ignore]`) : 5 000 logins chiffrés, déchiffrement total en moins de 2 s
