@@ -1376,6 +1376,51 @@ fn a_strangers_full_snapshot_is_refused_without_being_checked() {
     );
 }
 
+#[test]
+fn many_same_hlc_stranger_snapshots_load_fast() {
+    // The review's attack, round 4: `from_ops` sorted every operation of the
+    // account and list, strangers included, and on equal `hlc` rebuilt the
+    // signed message of both sides of every comparison (about 4 MB for a full
+    // snapshot): 32 of them took about 35 s. A stranger's operations are now
+    // set aside by signer before anything is serialized. One of them claims
+    // the pinned root as its signer (a forged signature), so that the
+    // stranger looks like a root a rotation introduces.
+    let snapshot = |i: usize| DeviceOp::RotateRoot {
+        new_root: dev(ROOT3).public.clone(),
+        members: vec![(dev(B).public.clone(), format!("{i}")); MAX_SNAPSHOT_ENTRIES],
+        revoked: vec![],
+    };
+    let mut ops: Vec<SignedDeviceOp> = (0..32).map(|i| sign(S, snapshot(i), 7)).collect();
+    let mut forged = sign(
+        S,
+        DeviceOp::RotateRoot {
+            new_root: dev(S).public.clone(),
+            members: vec![],
+            revoked: vec![],
+        },
+        7,
+    );
+    forged.signer = pinned();
+    ops.push(forged);
+    let honest = vec![
+        add(ROOT0, G, "genesis", 1),
+        add(ROOT0, B, "b", 2),
+        rotate(ROOT0, ROOT1, &[(G, "genesis"), (B, "b")], &[], 3),
+        add(ROOT1, C, "c", 4),
+    ];
+    ops.extend(honest.iter().cloned());
+
+    let started = std::time::Instant::now();
+    let loaded = rebuilt(&ops);
+    let spent = started.elapsed();
+    assert_eq!(authorized(&loaded), ids(&[G, B, C]));
+    assert_eq!(loaded.ops(), built(&honest).ops());
+    assert!(
+        spent < std::time::Duration::from_secs(3),
+        "loading 32 stranger snapshots took {spent:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // A forked root
 // ---------------------------------------------------------------------------

@@ -145,16 +145,21 @@
 //! [`DeviceList::insert`] judges an operation in this order, cheapest first, so
 //! that somebody who is not a root cannot make a device work: the account and
 //! the list; whether the signer is a root of the chain (one fingerprint
-//! lookup: [`CoreError::Unauthorized`], and nothing else is looked at); the
-//! signature; the format; then what depends on the stored operations (a
-//! duplicate, a cycle, the room left). An operation whose signer is not (yet)
+//! lookup: [`CoreError::Unauthorized`], and nothing else is looked at); an
+//! exact copy of a stored operation (a byte comparison: it is accepted again
+//! without any crypto, so a relay that replays costs nothing); the signature;
+//! the format; then what depends on the stored operations (a duplicate signed
+//! again, a cycle, the room left). An operation whose signer is not (yet)
 //! in the chain is not stored: an operation of a new root can arrive before
 //! the `RotateRoot` that introduces it, and the sync layer delivers it again
 //! once the `RotateRoot` is stored. [`DeviceList::from_ops`] does that itself,
 //! and with the same economy: it applies a batch until nothing more can be
-//! applied, and checks an operation only once its signer has entered the chain,
-//! so the order of the batch does not matter and a stranger's operations are
-//! never checked.
+//! applied, and looks at an operation only once its signer has entered the
+//! chain, so the order of the batch does not matter. A stranger's operation
+//! (one whose signer never enters the chain, whatever it claims to rotate to)
+//! costs one fingerprint of its signer: it is never serialized, sorted or
+//! checked. An operation whose signer enters the chain is serialized once (its
+//! place in the log), sorted with the others of the chain, and checked once.
 //!
 //! # Bounds
 //!
@@ -348,16 +353,42 @@ pub fn sign_op(
     }
 }
 
-/// The order of the log: `hlc`, then the bytes of the signed message.
+/// The place of an operation in the log: `hlc`, then the bytes of the signed
+/// message (the order of the fields is the order of the log).
 ///
-/// `Equal` means the same account, list, operation, `hlc` and signer: the same
-/// operation (two valid signatures of it would be interchangeable).
+/// Equal keys mean the same account, list, operation, `hlc` and signer: the
+/// same operation (two valid signatures of it would be interchangeable).
+/// Building one serializes the operation, so it is built once per operation,
+/// and only for an operation whose signer is a root of the chain.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct LogKey {
+    hlc: Hlc,
+    message: Vec<u8>,
+}
+
+impl LogKey {
+    fn of(op: &SignedDeviceOp) -> LogKey {
+        LogKey {
+            hlc: op.hlc,
+            message: message_of(op),
+        }
+    }
+
+    /// Where `stored` is in the log compared to the operation of this key.
+    /// The `hlc` carries a device id, so ties are rare: the bytes of `stored`
+    /// are only built then.
+    fn place_of(&self, stored: &SignedDeviceOp) -> Ordering {
+        stored
+            .hlc
+            .cmp(&self.hlc)
+            .then_with(|| message_of(stored).cmp(&self.message))
+    }
+}
+
+/// The order of the log, from scratch (the tests compare with it).
+#[cfg(test)]
 fn log_order(a: &SignedDeviceOp, b: &SignedDeviceOp) -> Ordering {
-    a.hlc
-        .cmp(&b.hlc)
-        // The `hlc` carries a device id, so ties are rare: the bytes are only
-        // built then.
-        .then_with(|| message_of(a).cmp(&message_of(b)))
+    LogKey::of(a).cmp(&LogKey::of(b))
 }
 
 /// What can be checked about an operation without any other context.
@@ -409,13 +440,14 @@ struct OpKeys {
 /// Checks the signature of an operation, then its format. The signer has to be
 /// a root of the chain already (the caller looked it up: `signer` is its
 /// fingerprint): this is the expensive part, and nobody else gets to it.
-fn check(op: &SignedDeviceOp, signer: [u8; 32]) -> Result<OpKeys, CoreError> {
+/// `message` is the signed message of `op` (its [`LogKey`]'s).
+fn check(op: &SignedDeviceOp, message: &[u8], signer: [u8; 32]) -> Result<OpKeys, CoreError> {
     #[cfg(test)]
     CHECKS.with(|checks| checks.set(checks.get() + 1));
     // `verify` checks the signer's record as far as it needs to: a signer in
     // the chain is the pinned root or the (validated) `new_root` of a stored
     // `RotateRoot`.
-    op.signer.verify(&message_of(op), &op.sig)?;
+    op.signer.verify(message, &op.sig)?;
     check_format(op)?;
     Ok(OpKeys {
         signer,
@@ -452,7 +484,7 @@ pub struct DeviceList {
     list_id: [u8; 16],
     /// The root the list starts from.
     pinned: DevicePublic,
-    /// The stored operations, in [`log_order`]. Every one verified and signed
+    /// The stored operations, in the order of their [`LogKey`]. Every one verified and signed
     /// by a root of the chain.
     ops: Vec<SignedDeviceOp>,
     /// What is known about each of `ops`.
@@ -546,8 +578,10 @@ impl DeviceList {
     /// device from loading the list; nothing here panics on any input. An
     /// operation of a root that a `RotateRoot` of the same batch introduces is
     /// applied: the batch is applied until nothing more can be, so its order
-    /// does not matter. An operation is only checked once its signer is in the
-    /// chain, so a stranger's operations cost nothing. With more than
+    /// does not matter. An operation is only serialized, sorted and checked
+    /// once its signer is in the chain: a stranger's operation costs one
+    /// fingerprint of its signer, however large it is and however many share
+    /// its `hlc`. With more than
     /// [`MAX_DEVICE_OPS`] applicable operations the list is
     /// [compromised](ListStatus::Compromised), as it is by
     /// [`insert`](Self::insert) (the rest of the batch is not looked at).
@@ -561,64 +595,84 @@ impl DeviceList {
     }
 
     /// [`from_ops`](Self::from_ops) on an empty list.
+    ///
+    /// The same as applying the operations in the order of the log, pass after
+    /// pass, an operation being looked at in a pass if its signer is in the
+    /// chain by then, until a pass looks at nothing. But an operation is only
+    /// serialized (for its [`LogKey`]) once its signer has entered the chain:
+    /// the operations of a signer that never does cost one fingerprint each.
     fn filled_with(mut self, ops: Vec<SignedDeviceOp>) -> DeviceList {
         let list = &mut self;
 
         // What can be told without checking anything: the account, the list,
-        // and the fingerprint of the signer. In the order of the log, so that
-        // the result depends on the set only, whatever the order of `ops`.
-        let mut waiting: Vec<(SignedDeviceOp, [u8; 32])> = ops
-            .into_iter()
-            .filter(|op| list.belongs(op).is_ok())
-            .map(|op| {
-                let signer = op.signer.fingerprint();
-                (op, signer)
-            })
-            .collect();
-        waiting.sort_by(|(a, _), (b, _)| log_order(a, b));
+        // and the fingerprint of the signer. The arrival only tells twins
+        // apart, and only while they are looked at: it never decides what is
+        // kept.
+        let mut by_signer: BTreeMap<[u8; 32], Vec<(usize, SignedDeviceOp)>> = BTreeMap::new();
+        for (arrival, op) in ops.into_iter().enumerate() {
+            if list.belongs(&op).is_ok() {
+                by_signer
+                    .entry(op.signer.fingerprint())
+                    .or_default()
+                    .push((arrival, op));
+            }
+        }
+        // The operations of a signer that has just entered the chain, with
+        // their keys.
+        type Entry = ((LogKey, usize), (SignedDeviceOp, [u8; 32]));
+        let mut entered = |signer: [u8; 32]| -> Vec<Entry> {
+            by_signer
+                .remove(&signer)
+                .into_iter()
+                .flatten()
+                .map(|(arrival, op)| ((LogKey::of(&op), arrival), (op, signer)))
+                .collect()
+        };
 
-        // Apply until nothing moves: an operation of a new root waits for the
-        // `RotateRoot` that introduces it, and is only checked then.
-        let mut accepted: Vec<(SignedDeviceOp, OpKeys)> = Vec::new();
-        'passes: loop {
-            let before = waiting.len();
-            let mut later = Vec::new();
-            for (op, signer) in waiting {
-                if !list.chain.contains(&signer) {
-                    later.push((op, signer));
-                    continue;
-                }
+        // Pass after pass, in the order of the log: an operation of a new root
+        // waits for the `RotateRoot` that introduces it, and is only looked at
+        // in the pass that applies it if it comes after it in the log; in the
+        // next pass otherwise.
+        let mut next: Vec<Entry> = entered(list.pinned.fingerprint());
+        let mut accepted: Vec<(LogKey, SignedDeviceOp, OpKeys)> = Vec::new();
+        'passes: while !next.is_empty() {
+            let mut pass: BTreeMap<(LogKey, usize), (SignedDeviceOp, [u8; 32])> =
+                next.drain(..).collect();
+            while let Some(((key, _), (op, signer))) = pass.pop_first() {
                 // The same operation again (twins are next to each other).
-                if accepted
-                    .last()
-                    .is_some_and(|(last, _)| log_order(last, &op) == Ordering::Equal)
-                {
+                if accepted.last().is_some_and(|(last, ..)| *last == key) {
                     continue;
                 }
                 // Dropped for good: a bad one, or a cycle (see
                 // `closes_a_cycle`).
-                let Ok(keys) = check(&op, signer) else {
+                let Ok(keys) = check(&op, &key.message, signer) else {
                     continue;
                 };
                 if list.closes_a_cycle(&keys) {
                     continue;
                 }
                 list.admit(&keys);
-                accepted.push((op, keys));
+                if let Some(new_root) = keys.new_root {
+                    for (place, entry) in entered(new_root) {
+                        if place.0 > key {
+                            pass.insert(place, entry);
+                        } else {
+                            next.push((place, entry));
+                        }
+                    }
+                }
+                accepted.push((key, op, keys));
                 // One more than fits is what compromises the list: it is not
                 // worth looking at the rest.
                 if accepted.len() > list.max_ops {
                     break 'passes;
                 }
             }
-            waiting = later;
-            if waiting.len() == before || waiting.is_empty() {
-                break;
-            }
         }
 
-        accepted.sort_by(|(a, _), (b, _)| log_order(a, b));
-        (list.ops, list.keys) = accepted.into_iter().unzip();
+        // Twins are never both accepted, so the keys are all different.
+        accepted.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        (list.ops, list.keys) = accepted.into_iter().map(|(_, op, keys)| (op, keys)).unzip();
         list.refresh();
         self
     }
@@ -626,10 +680,12 @@ impl DeviceList {
     /// Adds an operation to the list.
     ///
     /// Checks, in this order (cheapest first): the operation is for this
-    /// account and this list; its signer is a root of the chain; its signature;
-    /// its format (device records valid, names and snapshot within the
-    /// limits); then, against what is stored, whether it is a duplicate (that
-    /// does nothing), whether it closes a cycle, and whether there is room.
+    /// account and this list; its signer is a root of the chain; whether it is
+    /// an exact copy of a stored operation (that does nothing, and costs no
+    /// crypto); its signature; its format (device records valid, names and
+    /// snapshot within the limits); then, against what is stored, whether it
+    /// is a duplicate with another signature (that does nothing either),
+    /// whether it closes a cycle, and whether there is room.
     /// The order of the insertions does not matter.
     ///
     /// An operation of a root that the stored `RotateRoot`s do not (yet)
@@ -660,8 +716,20 @@ impl DeviceList {
         if !self.chain.contains(&signer) {
             return Err(CoreError::Unauthorized);
         }
-        let keys = check(&op, signer)?;
-        let position = match self.ops.binary_search_by(|stored| log_order(stored, &op)) {
+        // An exact copy of a stored operation (a relay that replays): nothing
+        // to do, and nothing to check. The stored operations of this `hlc` are
+        // next to each other, and there are rarely more than one.
+        let same_hlc = self.ops.partition_point(|stored| stored.hlc < op.hlc);
+        if self.ops[same_hlc..]
+            .iter()
+            .take_while(|stored| stored.hlc == op.hlc)
+            .any(|stored| *stored == op)
+        {
+            return Ok(());
+        }
+        let key = LogKey::of(&op);
+        let keys = check(&op, &key.message, signer)?;
+        let position = match self.ops.binary_search_by(|stored| key.place_of(stored)) {
             Ok(_) => return Ok(()),
             Err(position) => position,
         };
@@ -1575,6 +1643,31 @@ mod tests {
     // The order of the checks
     // -----------------------------------------------------------------------
 
+    /// A replaying relay costs no crypto: an exact copy of a stored operation
+    /// is found before the signature is looked at.
+    #[test]
+    fn duplicate_insert_skips_verification() {
+        let root = identity(1);
+        let op = add_device(&root, &identity(3).public(), 1);
+        let mut list = DeviceList::new(ACCOUNT, LIST, root.public());
+        let start = checks();
+        assert_eq!(list.insert(op.clone()), Ok(()));
+        assert_eq!(checks(), start + 1);
+        for _ in 0..3 {
+            assert_eq!(list.insert(op.clone()), Ok(()));
+        }
+        assert_eq!(checks(), start + 1);
+        assert_eq!(list.ops(), std::slice::from_ref(&op));
+
+        // A copy with another signature is not the stored bytes: it is checked
+        // (and refused) as before.
+        let mut forged = op.clone();
+        forged.sig.ed25519[0] ^= 1;
+        assert_eq!(list.insert(forged), Err(CoreError::InvalidSignature));
+        assert_eq!(checks(), start + 2);
+        assert_eq!(list.ops(), std::slice::from_ref(&op));
+    }
+
     /// Somebody who is not a root must not make a device work: their operation
     /// is judged on one fingerprint lookup, before the signature and before the
     /// (long) format check of a snapshot, and `from_ops` does not look at it.
@@ -1736,7 +1829,7 @@ mod tests {
             ),
         ];
         for stray in strays {
-            let keys = check(&stray, stray.signer.fingerprint()).unwrap();
+            let keys = check(&stray, &message_of(&stray), stray.signer.fingerprint()).unwrap();
             list.ops.push(stray);
             list.keys.push(keys);
             list.refresh();
@@ -1763,7 +1856,7 @@ mod tests {
         assert_eq!(list.ops().len(), 1);
 
         // Stored by hand, as if some other code had.
-        let keys = check(&back, back.signer.fingerprint()).unwrap();
+        let keys = check(&back, &message_of(&back), back.signer.fingerprint()).unwrap();
         list.ops.push(back);
         list.keys.push(keys);
         list.refresh();
