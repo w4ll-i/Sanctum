@@ -369,10 +369,11 @@ tests/vectors/core-vectors.json vecteurs générés par le natif, vérifiés par
     `InviterState::on_join(self, req: &JoinRequest, now_ms: u64) -> Result<(PairingChallenge, InviterAwaitingConfirm), CoreError>` ;
     `InviterAwaitingConfirm::sas(&self) -> String` (6 chiffres) ;
     `InviterAwaitingConfirm::confirm(self, root: &DeviceIdentity /* devlist_root, mot de passe ressaisi */, acc: &UnlockedAccount, bundle: &AccountBundle, devices: &mut DeviceList, clock: &mut HlcClock, now_ms: u64) -> Result<Welcome, CoreError>` (signe l'`Add` de l'arrivant avec la racine et l'insère)
-  - Arrivant : `pub fn join(id: &DeviceIdentity, name: &str, offer: &PairingOffer, now_ms: u64) -> Result<(JoinRequest, JoinerState), CoreError>` ;
-    `JoinerState::on_challenge(self, ch: &PairingChallenge) -> Result<JoinerAwaitingWelcome, CoreError>` ;
-    `JoinerAwaitingWelcome::sas(&self) -> String` ;
-    `JoinerAwaitingWelcome::on_welcome(self, w: &Welcome) -> Result<JoinedAccount, CoreError>`
+  - Arrivant *(révisé après revue de sécurité : l'inviteur signe le défi, l'arrivant confirme le SAS puis vérifie le coffre avec le mot de passe maître)* :
+    `pub fn join(id: &DeviceIdentity, name: &str, offer: &PairingOffer, now_ms: u64) -> Result<(JoinRequest, JoinerState), CoreError>` ;
+    `JoinerState::on_challenge(self, ch: &PairingChallenge, now_ms: u64) -> Result<JoinerAwaitingConfirm, CoreError>` (vérifie la signature hybride de l'inviteur sur `"sanctum/v2/pair/challenge" || transcript || ct`) ;
+    `JoinerAwaitingConfirm::{sas(&self) -> String, confirm_sas(self) -> JoinerAwaitingWelcome}` ;
+    `JoinerAwaitingWelcome::on_welcome(self, w: &Welcome, password: &str, now_ms: u64) -> Result<JoinedAccount, CoreError>` (déverrouille le bundle reçu, compare `account_key` et la racine de la liste)
   - `pub struct JoinedAccount { pub bundle: AccountBundle, pub account_key: SecretKey32, pub devlist_root: DevicePublic, pub device_ops: Vec<SignedDeviceOp> }` (la racine épinglée voyage dans le `Welcome` authentifié)
   - Détails :
     - `transcript = SHA-256(offer || joiner_public || inviter_public)` ;
