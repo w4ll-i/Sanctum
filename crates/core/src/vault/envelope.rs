@@ -165,10 +165,13 @@ pub fn tombstone(
 /// # Errors
 ///
 /// - [`CoreError::Decrypt`] if authentication fails (this includes a forged
-///   `deleted` flag on a live item).
+///   `deleted` flag on a live item), for a well-formed record: a structurally
+///   broken blob (too short to be an envelope) gives `Malformed` before any
+///   authentication can be attempted.
 /// - [`CoreError::Malformed`] for a structural problem: an authentic tombstone
 ///   that carries a wrapped key (that field is not authenticated) or content,
-///   a live item with a missing or truncated key or blob.
+///   a live item with a missing or truncated key or blob, a blob too short to
+///   be an envelope.
 pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), CoreError> {
     if e.deleted {
         // Authenticate first, so that a forged deletion of a well-formed record (a live item whose
@@ -201,8 +204,10 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
 /// - [`CoreError::Decrypt`] if authentication fails: wrong account key, or a
 ///   blob or key that was altered, moved to another item, or given another
 ///   `hlc`, `prev_hlc` or `deleted` flag. A tombstone is authenticated before
-///   it is reported as one, so a forged deletion is a `Decrypt` failure, never
-///   `Malformed("tombstone")`.
+///   it is reported as one, so a forged deletion of a well-formed record is a
+///   `Decrypt` failure, never `Malformed("tombstone")`. (A structurally broken
+///   blob, too short to be an envelope, gives `Malformed` before any
+///   authentication can be attempted.)
 pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item, CoreError> {
     if e.deleted {
         verify_item(account_key, e)?;
