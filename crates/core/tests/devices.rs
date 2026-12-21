@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 
 const ACCOUNT: Uuid = Uuid::from_u128(0xACC0);
 const OTHER_ACCOUNT: Uuid = Uuid::from_u128(0xBAD0);
+/// The identity of the list the fixtures build, and of another one.
+const LIST: [u8; 16] = [0x11; 16];
+const OTHER_LIST: [u8; 16] = [0x22; 16];
 
 /// An identity with its keys derived once: key generation is the slow part.
 struct Dev {
@@ -71,7 +74,7 @@ fn at(wall_ms: u64) -> Hlc {
 }
 
 fn sign(signer: usize, op: DeviceOp, wall_ms: u64) -> SignedDeviceOp {
-    sign_op(&dev(signer).identity, ACCOUNT, op, at(wall_ms))
+    sign_op(&dev(signer).identity, ACCOUNT, LIST, op, at(wall_ms))
 }
 
 fn add(signer: usize, target: usize, name: &str, wall_ms: u64) -> SignedDeviceOp {
@@ -123,23 +126,27 @@ fn pinned() -> DevicePublic {
 
 /// A list pinned to `ROOT0`, with nothing in it.
 fn empty_list() -> DeviceList {
-    DeviceList::new(ACCOUNT, pinned())
+    DeviceList::new(ACCOUNT, LIST, pinned())
 }
 
-/// The genesis list: `ROOT0` adds `G` at wall time 1.
+/// The genesis list of the fixtures (`DeviceList::genesis` draws a random list
+/// identity, which the fixtures could not sign for): `ROOT0` adds `G` at wall
+/// time 1 to the list `LIST`.
 fn genesis() -> (DeviceList, SignedDeviceOp) {
-    DeviceList::genesis(
-        &dev(ROOT0).identity,
-        ACCOUNT,
-        dev(G).public.clone(),
-        "genesis",
-        at(1),
-    )
-    .expect("genesis")
+    let mut list = empty_list();
+    let op = list
+        .add(
+            &dev(ROOT0).identity,
+            dev(G).public.clone(),
+            "genesis",
+            at(1),
+        )
+        .expect("genesis");
+    (list, op)
 }
 
 fn rebuilt(ops: &[SignedDeviceOp]) -> DeviceList {
-    DeviceList::from_ops(ACCOUNT, pinned(), ops.to_vec())
+    DeviceList::from_ops(ACCOUNT, LIST, pinned(), ops.to_vec())
 }
 
 /// Every op inserted in order; every insertion must succeed.
@@ -261,6 +268,7 @@ fn a_new_list_has_nobody_and_pins_its_root() {
     assert_eq!(list.current_root(), Some(&dev(ROOT0).public));
     assert_eq!(list.pinned_root(), &dev(ROOT0).public);
     assert_eq!(list.account_id(), ACCOUNT);
+    assert_eq!(list.list_id(), LIST);
     assert!(!list.is_authorized(&dev(G).id));
     // The root is not a device.
     assert!(!list.is_authorized(&dev(ROOT0).id));
@@ -283,6 +291,7 @@ fn genesis_device_authorized() {
 
     // The op is what every other device needs: signed by the root, not by G.
     assert_eq!(op.account_id, ACCOUNT);
+    assert_eq!(op.list_id, list.list_id());
     assert_eq!(op.signer, dev(ROOT0).public);
     assert!(matches!(
         &op.op,
@@ -306,6 +315,34 @@ fn genesis_rejects_what_insert_would() {
         DeviceList::genesis(root, ACCOUNT, broken, "g", at(1)),
         Err(CoreError::Malformed(_))
     ));
+}
+
+#[test]
+fn genesis_draws_a_fresh_list_id_and_signs_for_it() {
+    let root = &dev(ROOT0).identity;
+    let start =
+        || DeviceList::genesis(root, ACCOUNT, dev(G).public.clone(), "genesis", at(1)).unwrap();
+    let (first, first_op) = start();
+    let (second, second_op) = start();
+    // Random, and never the placeholder of the fixtures.
+    assert_ne!(first.list_id(), second.list_id());
+    assert_ne!(first.list_id(), [0; 16]);
+    assert_ne!(first.list_id(), LIST);
+    assert_eq!(first_op.list_id, first.list_id());
+    assert_eq!(second_op.list_id, second.list_id());
+
+    // The operation is for its own list only: another device that has the list
+    // identity (with the pinned root) rebuilds the list from it ...
+    let loaded = DeviceList::from_ops(ACCOUNT, first.list_id(), pinned(), vec![first_op.clone()]);
+    assert_eq!(summary(&loaded), summary(&first));
+    assert_eq!(loaded.list_id(), first.list_id());
+    // ... and the other list refuses it, though it has the same root.
+    let mut other = DeviceList::new(ACCOUNT, second.list_id(), pinned());
+    assert!(matches!(
+        other.insert(first_op.clone()),
+        Err(CoreError::Malformed(_))
+    ));
+    assert!(other.ops().is_empty());
 }
 
 #[test]
@@ -450,7 +487,7 @@ fn hlc_decides_nothing_about_authority() {
 #[test]
 fn stolen_device_cannot_add_or_revoke() {
     // The thief has everything the device has: its identity (so the keys that
-    // sign) and the whole log. He does not have the master password.
+    // sign) and the whole log. They do not have the master password.
     let (mut list, _) = genesis();
     list.add(&dev(ROOT0).identity, dev(B).public.clone(), "stolen", at(2))
         .unwrap();
@@ -477,6 +514,7 @@ fn stolen_device_cannot_add_or_revoke() {
             sign_op(
                 thief,
                 ACCOUNT,
+                LIST,
                 DeviceOp::Add {
                     device: dev(E).public.clone(),
                     name: "mine".into(),
@@ -486,12 +524,14 @@ fn stolen_device_cannot_add_or_revoke() {
             sign_op(
                 thief,
                 ACCOUNT,
+                LIST,
                 DeviceOp::Revoke { device: dev(G).id },
                 at(wall_ms),
             ),
             sign_op(
                 thief,
                 ACCOUNT,
+                LIST,
                 DeviceOp::RotateRoot {
                     new_root: dev(E).public.clone(),
                     members: vec![(dev(B).public.clone(), "stolen".into())],
@@ -617,6 +657,7 @@ fn wrong_account_id_rejected() {
     let op = sign_op(
         &dev(ROOT0).identity,
         OTHER_ACCOUNT,
+        LIST,
         DeviceOp::Add {
             device: dev(B).public.clone(),
             name: "b".into(),
@@ -691,14 +732,58 @@ fn bad_signature_rejected() {
 }
 
 #[test]
-fn a_bad_signature_is_reported_before_the_signer_is_judged() {
-    // A stranger's operation with a bad signature is a bad signature; with a
-    // good one it is unauthorized.
+fn the_signer_is_judged_before_the_signature_and_the_format() {
+    // Cheapest first: the account and the list, then whether the signer is a
+    // root at all, then the signature, then the format. A stranger's operation
+    // is unauthorized however wrong it is otherwise (it costs nothing to say
+    // so), and a root's is judged on its signature before its format.
     let (mut list, _) = genesis();
+    let too_long = "x".repeat(MAX_NAME_CHARS + 1);
+
+    // A stranger: unauthorized with a good signature, with a bad one, and with
+    // a bad format as well.
     let mut op = add(S, B, "b", 2);
     assert_eq!(list.insert(op.clone()), Err(CoreError::Unauthorized));
     op.sig.mldsa65[0] ^= 1;
-    assert_eq!(list.insert(op), Err(CoreError::InvalidSignature));
+    assert_eq!(list.insert(op), Err(CoreError::Unauthorized));
+    let mut worse = add(S, B, &too_long, 3);
+    worse.sig.ed25519[0] ^= 1;
+    assert_eq!(list.insert(worse), Err(CoreError::Unauthorized));
+
+    // A root: a bad signature is a bad signature, whatever the format; a good
+    // one gets as far as the format.
+    let mut forged = add(ROOT0, B, &too_long, 4);
+    forged.sig.mldsa65[0] ^= 1;
+    assert_eq!(list.insert(forged), Err(CoreError::InvalidSignature));
+    assert!(matches!(
+        list.insert(add(ROOT0, B, &too_long, 5)),
+        Err(CoreError::Malformed(_))
+    ));
+
+    // The account and the list come first of all.
+    let elsewhere = sign_op(
+        &dev(S).identity,
+        OTHER_ACCOUNT,
+        LIST,
+        DeviceOp::Revoke { device: dev(G).id },
+        at(6),
+    );
+    assert!(matches!(
+        list.insert(elsewhere),
+        Err(CoreError::Malformed(_))
+    ));
+    let other_list = sign_op(
+        &dev(S).identity,
+        ACCOUNT,
+        OTHER_LIST,
+        DeviceOp::Revoke { device: dev(G).id },
+        at(7),
+    );
+    assert!(matches!(
+        list.insert(other_list),
+        Err(CoreError::Malformed(_))
+    ));
+    assert_eq!(list.ops().len(), 1);
 }
 
 #[test]
@@ -779,15 +864,20 @@ fn malformed_device_records_are_rejected() {
 #[test]
 fn a_rotation_must_name_another_root() {
     let (mut list, _) = genesis();
+    // It is the format that says so (a rotation to oneself is malformed on its
+    // own, whatever the list), not the refusal of a loop.
     let op = rotate(ROOT0, ROOT0, &[(G, "genesis")], &[], 2);
-    assert!(matches!(list.insert(op), Err(CoreError::Malformed(_))));
-    // The format is judged before the signer: a stranger's rotation to itself
-    // is malformed, not merely unauthorized.
+    assert_eq!(
+        list.insert(op.clone()),
+        Err(CoreError::Malformed(
+            "a root rotation must name another root".into()
+        ))
+    );
+    assert!(rebuilt(&[op]).ops().is_empty());
+    // The format is judged last: a stranger's rotation to itself is merely
+    // unauthorized (and so is anybody's who is not a root).
     let strangers = rotate(S, S, &[], &[], 3);
-    assert!(matches!(
-        list.insert(strangers),
-        Err(CoreError::Malformed(_))
-    ));
+    assert_eq!(list.insert(strangers), Err(CoreError::Unauthorized));
     assert_eq!(list.ops().len(), 1);
 }
 
@@ -1011,10 +1101,10 @@ fn helpers_refuse_a_root_that_is_not_current() {
 }
 
 #[test]
-fn ops_by_retired_root_ignored_after_rotation() {
-    // The old password leaks, or a device that had not seen the rotation still
-    // signs with the old root. Whatever the timestamp, it changes nothing once
-    // the rotation is in the log.
+fn adds_by_a_retired_root_are_ignored_after_rotation() {
+    // The old password leaks, or a device that had not seen the rotation yet
+    // still signs with the old root. Whatever the timestamp, an `Add` of it
+    // authorizes nobody once the rotation is in the log.
     let log = vec![
         add(ROOT0, G, "genesis", 10),
         add(ROOT0, B, "b", 20),
@@ -1028,9 +1118,7 @@ fn ops_by_retired_root_ignored_after_rotation() {
         add(ROOT0, E, "backdated", 5),        // before everything
         add(ROOT0, E, "before rotation", 29), // just before the rotation
         add(ROOT0, E, "after rotation", 100), // after it
-        revoke(ROOT0, G, 5),                  // a revocation of the genesis device
-        revoke(ROOT0, G, 100),
-        add(ROOT0, G, "renamed", 5), // a rename attempt
+        add(ROOT0, G, "renamed", 5),          // a rename attempt
     ];
     for attack in &backdated {
         let mut all = log.clone();
@@ -1049,6 +1137,46 @@ fn ops_by_retired_root_ignored_after_rotation() {
 }
 
 #[test]
+fn a_retired_root_can_still_revoke_and_only_revoke() {
+    // A `Revoke` counts whichever root of the chain signed it: revoking is
+    // fail-safe (it locks a device out, never in), and a revocation that a
+    // rotation did not know of must not be lost.
+    let log = vec![
+        add(ROOT0, G, "genesis", 10),
+        add(ROOT0, B, "b", 20),
+        rotate(ROOT0, ROOT1, &[(G, "genesis"), (B, "b")], &[], 30),
+        add(ROOT1, C, "c", 40),
+    ];
+    for (revoked, wall_ms) in [(G, 5), (G, 100), (B, 25), (C, 35)] {
+        let mut all = log.clone();
+        all.push(revoke(ROOT0, revoked, wall_ms));
+        let want: BTreeSet<DeviceId> = ids(&[G, B, C])
+            .difference(&ids(&[revoked]))
+            .copied()
+            .collect();
+        assert_members_in_every_order(&all, &want);
+        // One by one, to a list that already has the rotation.
+        let mut list = built(&log);
+        list.insert(all[4].clone()).unwrap();
+        assert_eq!(authorized(&list), want);
+        // The current root cannot bring it back.
+        list.add(
+            &dev(ROOT1).identity,
+            dev(revoked).public.clone(),
+            "again",
+            at(200),
+        )
+        .unwrap();
+        assert_eq!(authorized(&list), want);
+    }
+    // ... but it cannot add anybody, with the same operations.
+    let mut all = log.clone();
+    all.push(revoke(ROOT0, B, 100));
+    all.push(add(ROOT0, E, "evil", 101));
+    assert_members_in_every_order(&all, &ids(&[G, C]));
+}
+
+#[test]
 fn a_retired_root_cannot_undo_a_revocation_either() {
     let log = vec![
         add(ROOT0, G, "genesis", 1),
@@ -1060,6 +1188,192 @@ fn a_retired_root_cannot_undo_a_revocation_either() {
     all.push(add(ROOT0, B, "b", 5));
     all.push(add(ROOT1, B, "b", 6));
     assert_members_in_every_order(&all, &ids(&[G]));
+}
+
+// ---------------------------------------------------------------------------
+// Revocations are permanent across rotations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_withheld_revoke_is_not_lost_when_the_root_rotates_elsewhere() {
+    // The review's attack: the relay withholds a `Revoke` of a stolen device
+    // from the device that rotates the root, so the snapshot of the rotation
+    // still lists it as a member. Once everything is delivered, everywhere, the
+    // stolen device must be out, not back in for good.
+    let root0 = &dev(ROOT0).identity;
+    let root1 = &dev(ROOT1).identity;
+    let (mut x, add_g) = genesis();
+    let add_s = x
+        .add(root0, dev(B).public.clone(), "stolen", at(2))
+        .unwrap();
+    // Device X revokes the stolen device.
+    let revocation = x.revoke(root0, dev(B).id, at(3)).unwrap();
+    assert!(!x.is_authorized(&dev(B).id));
+    // Device Y never got the revocation, and rotates the root.
+    let mut y = rebuilt(&[add_g.clone(), add_s.clone()]);
+    let rotation = y.rotate_root(root0, root1, at(4)).unwrap();
+    assert!(y.is_authorized(&dev(B).id), "Y cannot know better yet");
+
+    // Everything delivered, in any order.
+    let all = [add_g, add_s, revocation.clone(), rotation.clone()];
+    assert_members_in_every_order(&all, &ids(&[G]));
+    for order in permutations(&all) {
+        assert_eq!(rebuilt(&order).current_root(), Some(&dev(ROOT1).public));
+    }
+    // One by one: X receives the rotation, Y the revocation.
+    x.insert(rotation).unwrap();
+    assert_eq!(authorized(&x), ids(&[G]));
+    y.insert(revocation).unwrap();
+    assert_eq!(authorized(&y), ids(&[G]));
+    assert_eq!(summary(&x), summary(&y));
+    assert_eq!(summary(&offered_until_stable(x.ops())), summary(&x));
+
+    // The new root cannot bring it back, and carries the revocation on.
+    x.add(root1, dev(B).public.clone(), "again", at(5)).unwrap();
+    assert!(!x.is_authorized(&dev(B).id));
+    let handover = x.rotate_root(root1, &dev(ROOT2).identity, at(6)).unwrap();
+    match &handover.op {
+        DeviceOp::RotateRoot { revoked, .. } => assert_eq!(revoked, &vec![dev(B).id]),
+        other => panic!("not a rotation: {other:?}"),
+    }
+    assert_eq!(authorized(&x), ids(&[G]));
+}
+
+#[test]
+fn revocations_survive_every_rotation_of_a_long_chain() {
+    // Each rotation is made by a device that has not seen the revocations of
+    // the epoch before: its snapshot lists the revoked devices as members.
+    let log = vec![
+        add(ROOT0, G, "g", 1),
+        add(ROOT0, B, "b", 2),
+        revoke(ROOT0, B, 3),
+        rotate(ROOT0, ROOT1, &[(G, "g"), (B, "b")], &[], 4),
+        add(ROOT1, C, "c", 5),
+        revoke(ROOT1, C, 6),
+        rotate(ROOT1, ROOT2, &[(G, "g"), (B, "b"), (C, "c")], &[], 7),
+        add(ROOT2, D, "d", 8),
+        add(ROOT2, B, "b again", 9),
+    ];
+    assert_members_in_every_order(&log, &ids(&[G, D]));
+    for order in some_orders(&log) {
+        assert_eq!(rebuilt(&order).current_root(), Some(&dev(ROOT2).public));
+    }
+    // Without the last epoch's operations, the same through the first two.
+    assert_members_in_every_order(&log[..6], &ids(&[G]));
+}
+
+// ---------------------------------------------------------------------------
+// The list identity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn operations_of_another_list_are_refused() {
+    let good = add(ROOT0, B, "b", 2);
+    let elsewhere = sign_op(
+        &dev(ROOT0).identity,
+        ACCOUNT,
+        OTHER_LIST,
+        DeviceOp::Add {
+            device: dev(B).public.clone(),
+            name: "b".into(),
+        },
+        at(2),
+    );
+    // Same account, same root, same everything else: another list.
+    assert_ne!(good.list_id, elsewhere.list_id);
+    assert_ne!(good.sig, elsewhere.sig);
+    let (mut list, _) = genesis();
+    assert!(matches!(
+        list.insert(elsewhere.clone()),
+        Err(CoreError::Malformed(_))
+    ));
+    assert_eq!(list.ops().len(), 1);
+    let loaded = rebuilt(&[elsewhere.clone(), good.clone()]);
+    assert_eq!(authorized(&loaded), ids(&[B]));
+    assert_eq!(loaded.ops().len(), 1);
+
+    // The identity is part of the signature: an operation that is relabelled
+    // for another list does not verify there.
+    let mut relabelled = good;
+    relabelled.list_id = OTHER_LIST;
+    let mut other = DeviceList::new(ACCOUNT, OTHER_LIST, pinned());
+    assert_eq!(other.insert(relabelled), Err(CoreError::InvalidSignature));
+    assert!(other.insert(elsewhere).is_ok());
+}
+
+#[test]
+fn new_genesis_does_not_inherit_old_ops() {
+    // The review's attack: the old list is compromised (the old password
+    // leaked, and somebody forked it); the user starts again, pinning the root
+    // they hold now. The relay replays the operations of the old list into the
+    // new one: with the same account and the same root they would verify, and
+    // bring back the devices of the old list. The list identity stops them.
+    let root0 = &dev(ROOT0).identity;
+    let root1 = &dev(ROOT1).identity;
+    let (mut old, add_g) = genesis();
+    let rotation = old.rotate_root(root0, root1, at(2)).unwrap();
+    let add_d = old.add(root1, dev(D).public.clone(), "d", at(3)).unwrap();
+    let fork = rotate(ROOT0, ROOT2, &[], &[], 4);
+    old.insert(fork.clone()).unwrap();
+    assert_compromised(&old);
+
+    // A new genesis, under ROOT1 (a root of the old chain), with its own list.
+    let (mut fresh, fresh_add) =
+        DeviceList::genesis(root1, ACCOUNT, dev(G).public.clone(), "g, again", at(10)).unwrap();
+    assert_ne!(fresh.list_id(), old.list_id());
+    let replayed = [add_g, rotation, add_d, fork];
+    for op in &replayed {
+        assert!(matches!(
+            fresh.insert(op.clone()),
+            Err(CoreError::Malformed(_))
+        ));
+    }
+    assert_eq!(fresh.status(), ListStatus::Ok);
+    assert_eq!(authorized(&fresh), ids(&[G]));
+    assert!(!fresh.is_authorized(&dev(D).id));
+    assert_eq!(fresh.ops(), std::slice::from_ref(&fresh_add));
+
+    // Handed over as a batch, with the new ones, in any order: the same.
+    let mut all = replayed.to_vec();
+    all.push(fresh_add);
+    for order in some_orders(&all) {
+        let loaded = DeviceList::from_ops(ACCOUNT, fresh.list_id(), root1.public(), order);
+        assert_eq!(summary(&loaded), summary(&fresh));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a stranger can make a device do
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_strangers_full_snapshot_is_refused_without_being_checked() {
+    // The review's attack: a stranger's `RotateRoot` with a full snapshot used
+    // to be format-checked, member by member (about 6 s of CPU), before anybody
+    // asked who signed it. Now the signer is looked up first. The unit tests
+    // of the module count the checks; this one is the end-to-end cost, with a
+    // bound far below the cost of one such check (and far above the cost of
+    // a lookup).
+    let full = sign(
+        S,
+        DeviceOp::RotateRoot {
+            new_root: dev(ROOT3).public.clone(),
+            members: vec![(dev(B).public.clone(), "x".to_owned()); MAX_SNAPSHOT_ENTRIES],
+            revoked: vec![],
+        },
+        1,
+    );
+    let mut list = empty_list();
+    let started = std::time::Instant::now();
+    assert_eq!(list.insert(full.clone()), Err(CoreError::Unauthorized));
+    let loaded = rebuilt(&[full.clone(), full.clone(), full]);
+    let spent = started.elapsed();
+    assert!(loaded.ops().is_empty());
+    assert!(list.ops().is_empty());
+    assert!(
+        spent < std::time::Duration::from_secs(2),
+        "refusing four stranger snapshots took {spent:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1429,6 +1743,7 @@ fn from_ops_drops_junk_and_keeps_the_rest() {
         sign_op(
             &dev(ROOT0).identity,
             OTHER_ACCOUNT,
+            LIST,
             DeviceOp::Revoke { device: dev(G).id },
             at(3),
         ),
@@ -1468,40 +1783,44 @@ fn from_ops_drops_junk_and_keeps_the_rest() {
 // Bounds
 // ---------------------------------------------------------------------------
 
-// The mechanics of the limit (a full list refuses and evicts nothing, a batch
-// over the limit is cut the same way in any order) are tested in the unit
-// tests of the module with a small limit: signing 4096 operations takes
-// minutes. This test goes through the real limit once.
+// The mechanics of the limit (the operation over it compromises the list, and a
+// batch over it does too, in any order) are tested in the unit tests of the
+// module with a small limit: signing 4096 operations takes minutes. This test
+// goes through the real limit once.
 #[test]
 #[ignore = "signs 4101 operations: about ten minutes; run with --ignored"]
-fn device_list_full_at_the_real_limit() {
+fn device_list_over_the_real_limit_is_compromised() {
     let crowd: Vec<SignedDeviceOp> = (0..(MAX_DEVICE_OPS + 5) as u64)
         .map(|i| add(ROOT0, B, "b", i))
         .collect();
+    // Exactly the limit is a list like any other.
     let mut list = rebuilt(&crowd[..MAX_DEVICE_OPS]);
     assert_eq!(list.ops().len(), MAX_DEVICE_OPS);
+    assert_eq!(list.status(), ListStatus::Ok);
     assert!(list.is_authorized(&dev(B).id));
-    let before = summary(&list);
 
-    // A valid operation of the root is refused, and nothing is evicted.
-    let one_more = add(ROOT0, C, "c", 1_000_000);
+    // One more is stored, and compromises the list (it fails closed).
+    list.insert(crowd[MAX_DEVICE_OPS].clone()).unwrap();
+    assert_eq!(list.ops().len(), MAX_DEVICE_OPS + 1);
+    assert_compromised(&list);
+    // After that nothing new is stored; what is stored can be offered again.
     assert_eq!(
-        list.insert(one_more.clone()),
+        list.insert(crowd[MAX_DEVICE_OPS + 1].clone()),
         Err(CoreError::Malformed("device list full".into()))
     );
-    assert!(!list.ops().contains(&one_more));
-    assert_eq!(summary(&list), before);
-    // What is stored can be offered again: that is not an addition.
     list.insert(crowd[0].clone()).unwrap();
-    assert_eq!(summary(&list), before);
+    assert_eq!(list.ops().len(), MAX_DEVICE_OPS + 1);
 
-    // A batch over the limit is cut at the limit, the same way in any order.
+    // A batch over the limit is compromised the same way in any order, and
+    // keeps the same operations.
     let forward = rebuilt(&crowd);
     let mut reversed = crowd.clone();
     reversed.reverse();
     let backward = rebuilt(&reversed);
-    assert_eq!(forward.ops().len(), MAX_DEVICE_OPS);
+    assert_compromised(&forward);
+    assert_eq!(forward.ops().len(), MAX_DEVICE_OPS + 1);
     assert!(forward.ops() == backward.ops());
+    assert!(forward.ops() == list.ops());
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,6 +1898,7 @@ fn changing_the_master_password_rotates_the_root() {
     let backdated = sign_op(
         &root0,
         bundle.account_id,
+        list.list_id(),
         DeviceOp::Add {
             device: dev(E).public.clone(),
             name: "attacker".into(),
@@ -1591,6 +1911,7 @@ fn changing_the_master_password_rotates_the_root() {
     // Another device, pinned to the original root, follows.
     let other = DeviceList::from_ops(
         bundle.account_id,
+        list.list_id(),
         list.pinned_root().clone(),
         list.ops().to_vec(),
     );
@@ -1617,9 +1938,11 @@ fn recovery_starts_a_new_device_list() {
     assert_ne!(new_root.public(), old_root.public());
 
     // The old list is not carried over: pinned to the new root, it is empty,
-    // and the old root has no authority in it.
+    // and the old root has no authority in it. (A list with a new identity
+    // would not take the old operations either, even under the same root.)
     let carried = DeviceList::from_ops(
         bundle.account_id,
+        old_list.list_id(),
         new_root.public(),
         old_list.ops().to_vec(),
     );
@@ -1639,12 +1962,13 @@ fn recovery_starts_a_new_device_list() {
 }
 
 // ---------------------------------------------------------------------------
-// The oracle: membership computed from the set, without the module
+// The oracle: the list computed from the operations, without the module
 // ---------------------------------------------------------------------------
 
 struct Expected {
     compromised: bool,
-    stored: BTreeSet<Hlc>,
+    /// The `hlc`s of the stored operations, in the order of the log.
+    stored: Vec<Hlc>,
     members: BTreeMap<DeviceId, String>,
     root: Option<DeviceId>,
 }
@@ -1653,29 +1977,69 @@ struct Expected {
 /// then the Adds by `hlc`), its id and its name.
 type Candidate = ((u8, Option<Hlc>, usize), DeviceId, String);
 
-/// What the list of `ops` (a *set*) must be, written from the specification
-/// and using nothing of the module but the data types.
-fn oracle(ops: &[SignedDeviceOp], pinned: &DevicePublic) -> Expected {
-    // Who may sign: the pinned root, and what the rotations of those introduce.
-    let mut roots = BTreeSet::from([pinned.id()]);
-    loop {
-        let known = roots.len();
-        for op in ops {
-            if let DeviceOp::RotateRoot { new_root, .. } = &op.op {
-                if roots.contains(&op.signer.id()) {
-                    roots.insert(new_root.id());
-                }
+/// Whether the rotations `edges` (signer, new root) lead from `from` to `to`.
+fn reaches(edges: &[(DeviceId, DeviceId)], from: DeviceId, to: DeviceId) -> bool {
+    let mut seen = vec![from];
+    let mut todo = vec![from];
+    while let Some(here) = todo.pop() {
+        if here == to {
+            return true;
+        }
+        for &(signer, heir) in edges {
+            if signer == here && !seen.contains(&heir) {
+                seen.push(heir);
+                todo.push(heir);
             }
         }
-        if roots.len() == known {
+    }
+    false
+}
+
+/// The operations in the order of the log. (The `hlc`s of the cases and of the
+/// pool are all different.)
+fn in_log_order(ops: &[SignedDeviceOp]) -> Vec<SignedDeviceOp> {
+    let mut sorted = ops.to_vec();
+    sorted.sort_by_key(|op| op.hlc);
+    sorted
+}
+
+/// What the list must be once `arrival` has been offered, in that order, again
+/// and again until nothing more is stored (that is what `insert` and a sync
+/// layer do; a batch is the same with the operations in the order of the log).
+/// Written from the specification, using nothing of the module but the data
+/// types.
+fn oracle(arrival: &[SignedDeviceOp], pinned: &DevicePublic) -> Expected {
+    // What is stored: an operation of a root of the chain, unless it is a
+    // rotation that brings a root back (it names its signer, or a root from
+    // which the stored rotations lead to its signer).
+    let mut roots = BTreeSet::from([pinned.id()]);
+    let mut edges: Vec<(DeviceId, DeviceId)> = Vec::new();
+    let mut stored: Vec<&SignedDeviceOp> = Vec::new();
+    let mut waiting: Vec<&SignedDeviceOp> = arrival.iter().collect();
+    loop {
+        let before = waiting.len();
+        waiting.retain(|op| {
+            let signer = op.signer.id();
+            if !roots.contains(&signer) {
+                return true;
+            }
+            if let DeviceOp::RotateRoot { new_root, .. } = &op.op {
+                let heir = new_root.id();
+                if heir == signer || reaches(&edges, heir, signer) {
+                    return false;
+                }
+                edges.push((signer, heir));
+                roots.insert(heir);
+            }
+            stored.push(op);
+            false
+        });
+        if waiting.len() == before {
             break;
         }
     }
-    let stored: Vec<&SignedDeviceOp> = ops
-        .iter()
-        .filter(|op| roots.contains(&op.signer.id()))
-        .collect();
-    let stored_hlcs: BTreeSet<Hlc> = stored.iter().map(|op| op.hlc).collect();
+    stored.sort_by_key(|op| op.hlc);
+    let stored_hlcs: Vec<Hlc> = stored.iter().map(|op| op.hlc).collect();
     let compromised = Expected {
         compromised: true,
         stored: stored_hlcs.clone(),
@@ -1716,30 +2080,35 @@ fn oracle(ops: &[SignedDeviceOp], pinned: &DevicePublic) -> Expected {
     }
     let tip = walked[walked.len() - 1];
 
-    // Members of the epoch: candidates for each id, the best one names it.
-    // (0, listed position) for the snapshot, (1, hlc) for the tip's Adds.
-    let mut candidates: Vec<Candidate> = Vec::new();
+    // Revoking is permanent across epochs: every `Revoke` of every root of the
+    // chain, and every list of revoked ids of every snapshot.
     let mut revoked: BTreeSet<DeviceId> = BTreeSet::new();
-    if let Some(DeviceOp::RotateRoot {
-        members,
-        revoked: r,
-        ..
-    }) = introduced_by.map(|op| &op.op)
-    {
-        for (position, (device, name)) in members.iter().enumerate() {
-            candidates.push(((0, None, position), device.id(), name.clone()));
-        }
-        revoked.extend(r.iter().copied());
-    }
-    for op in stored.iter().filter(|op| op.signer.id() == tip) {
+    for op in stored.iter().filter(|op| walked.contains(&op.signer.id())) {
         match &op.op {
-            DeviceOp::Add { device, name } => {
-                candidates.push(((1, Some(op.hlc), 0), device.id(), name.clone()));
-            }
             DeviceOp::Revoke { device } => {
                 revoked.insert(*device);
             }
-            DeviceOp::RotateRoot { .. } => {}
+            DeviceOp::RotateRoot {
+                revoked: listed, ..
+            } => {
+                revoked.extend(listed.iter().copied());
+            }
+            DeviceOp::Add { .. } => {}
+        }
+    }
+
+    // Authorizing is scoped to the epoch of the tip: candidates for each id,
+    // the best one names it. (0, listed position) for the snapshot, (1, hlc)
+    // for the tip's Adds.
+    let mut candidates: Vec<Candidate> = Vec::new();
+    if let Some(DeviceOp::RotateRoot { members, .. }) = introduced_by.map(|op| &op.op) {
+        for (position, (device, name)) in members.iter().enumerate() {
+            candidates.push(((0, None, position), device.id(), name.clone()));
+        }
+    }
+    for op in stored.iter().filter(|op| op.signer.id() == tip) {
+        if let DeviceOp::Add { device, name } = &op.op {
+            candidates.push(((1, Some(op.hlc), 0), device.id(), name.clone()));
         }
     }
     candidates.sort_by_key(|candidate| candidate.0);
@@ -1766,7 +2135,8 @@ fn assert_matches_oracle(list: &DeviceList, want: &Expected) {
     assert_eq!(list.status(), status);
     assert_eq!(names(list), want.members);
     assert_eq!(list.current_root().map(DevicePublic::id), want.root);
-    let stored: BTreeSet<Hlc> = list.ops().iter().map(|op| op.hlc).collect();
+    // The stored log, operation for operation, in the order of the log.
+    let stored: Vec<Hlc> = list.ops().iter().map(|op| op.hlc).collect();
     assert_eq!(stored, want.stored);
     for n in [G, B, C, D, E, S] {
         assert_eq!(
@@ -1776,13 +2146,27 @@ fn assert_matches_oracle(list: &DeviceList, want: &Expected) {
     }
 }
 
+/// The list that a batch (`from_ops`) and the same operations offered one by
+/// one in the order given must be, both compared with the oracle.
+fn assert_both_ways_match_oracle(order: &[SignedDeviceOp]) {
+    assert_matches_oracle(&rebuilt(order), &oracle(&in_log_order(order), &pinned()));
+    assert_matches_oracle(&offered_until_stable(order), &oracle(order, &pinned()));
+}
+
 #[test]
 fn oracle_and_module_agree_with_hand_computed_cases() {
-    // (the operations, compromised?, the members by name, the root)
-    type Case = (Vec<SignedDeviceOp>, bool, Vec<(usize, &'static str)>, usize);
+    // (the operations, compromised?, the members by name, the root, how many
+    // operations are stored)
+    type Case = (
+        Vec<SignedDeviceOp>,
+        bool,
+        Vec<(usize, &'static str)>,
+        usize,
+        usize,
+    );
     let cases: Vec<Case> = vec![
         // Only the genesis device.
-        (vec![add(ROOT0, G, "g", 1)], false, vec![(G, "g")], ROOT0),
+        (vec![add(ROOT0, G, "g", 1)], false, vec![(G, "g")], ROOT0, 1),
         // A revoked device is out, a stranger's Add never counts.
         (
             vec![
@@ -1794,8 +2178,9 @@ fn oracle_and_module_agree_with_hand_computed_cases() {
             false,
             vec![(G, "g")],
             ROOT0,
+            3,
         ),
-        // One rotation: the snapshot carries on, old-root ops are ignored,
+        // One rotation: the snapshot carries on, old-root Adds are ignored,
         // new-root ops count.
         (
             vec![
@@ -1807,6 +2192,7 @@ fn oracle_and_module_agree_with_hand_computed_cases() {
             false,
             vec![(G, "g"), (B, "b")],
             ROOT1,
+            4,
         ),
         // The snapshot's revoked ids stay revoked.
         (
@@ -1817,6 +2203,37 @@ fn oracle_and_module_agree_with_hand_computed_cases() {
             false,
             vec![(G, "g")],
             ROOT1,
+            2,
+        ),
+        // A retired root's Revoke counts, before or after the rotation.
+        (
+            vec![
+                add(ROOT0, G, "g", 1),
+                add(ROOT0, B, "b", 2),
+                rotate(ROOT0, ROOT1, &[(G, "g"), (B, "b")], &[], 3),
+                revoke(ROOT0, B, 4),
+                add(ROOT1, C, "c", 5),
+                revoke(ROOT0, C, 6),
+                add(ROOT1, D, "d", 7),
+            ],
+            false,
+            vec![(G, "g"), (D, "d")],
+            ROOT1,
+            7,
+        ),
+        // A revocation that the snapshot of a later rotation did not know of.
+        (
+            vec![
+                add(ROOT0, G, "g", 1),
+                add(ROOT0, B, "b", 2),
+                revoke(ROOT0, B, 3),
+                rotate(ROOT0, ROOT1, &[(G, "g"), (B, "b")], &[], 4),
+                rotate(ROOT1, ROOT2, &[(G, "g"), (B, "b")], &[], 5),
+            ],
+            false,
+            vec![(G, "g")],
+            ROOT2,
+            5,
         ),
         // A fork.
         (
@@ -1827,6 +2244,7 @@ fn oracle_and_module_agree_with_hand_computed_cases() {
             true,
             vec![],
             ROOT0,
+            2,
         ),
         // A rotation of an unknown root is not part of the chain.
         (
@@ -1838,22 +2256,37 @@ fn oracle_and_module_agree_with_hand_computed_cases() {
             false,
             vec![(G, "g")],
             ROOT0,
+            1,
+        ),
+        // A rotation that brings a root back is not stored: the chain stays a
+        // line, and what the new root does still counts.
+        (
+            vec![
+                add(ROOT0, G, "g", 1),
+                rotate(ROOT0, ROOT1, &[(G, "g")], &[], 2),
+                rotate(ROOT1, ROOT0, &[(S, "evil")], &[], 3),
+                add(ROOT1, B, "b", 4),
+            ],
+            false,
+            vec![(G, "g"), (B, "b")],
+            ROOT1,
+            3,
         ),
     ];
-    for (ops, compromised, members, root) in cases {
+    for (ops, compromised, members, root, stored) in cases {
         let want_members: BTreeMap<DeviceId, String> = members
             .iter()
             .map(|&(n, name)| (dev(n).id, name.to_owned()))
             .collect();
-        let expected = oracle(&ops, &pinned());
+        let expected = oracle(&in_log_order(&ops), &pinned());
         assert_eq!(expected.compromised, compromised);
+        assert_eq!(expected.stored.len(), stored);
         if !compromised {
             assert_eq!(expected.members, want_members);
             assert_eq!(expected.root, Some(dev(root).id));
         }
         for order in some_orders(&ops) {
-            assert_matches_oracle(&rebuilt(&order), &expected);
-            assert_matches_oracle(&offered_until_stable(&order), &expected);
+            assert_both_ways_match_oracle(&order);
         }
     }
 }
@@ -1867,8 +2300,6 @@ struct Pool {
     /// chains are common.
     rotations: Vec<usize>,
     others: Vec<usize>,
-    /// The rotations that close a cycle when their signer is in the chain.
-    cyclic: Vec<usize>,
 }
 
 /// A rotation of the pool: signer, new root, snapshot members, snapshot revoked.
@@ -1912,8 +2343,9 @@ fn pool() -> &'static Pool {
             others.push(ops.len());
             ops.push(revoke(signer, target, tick()));
         }
-        // Rotations: a line, a fork at ROOT0, a fork at ROOT1, back edges (the
-        // two that close a cycle come last but one and last but two).
+        // Rotations: a line, a fork at ROOT0, a fork at ROOT1, two back edges
+        // (ROOT3 -> ROOT0 and ROOT2 -> ROOT1: each closes a cycle once the
+        // line it goes back along is stored), and a stranger's.
         let rotations_spec: [RotationSpec; 9] = [
             (ROOT0, ROOT1, &[(G, "s01"), (B, "s01")], &[C]),
             (ROOT0, ROOT2, &[(G, "s02")], &[]),
@@ -1930,13 +2362,10 @@ fn pool() -> &'static Pool {
             rotations.push(ops.len());
             ops.push(rotate(signer, new_root, members, revoked, at));
         }
-        // The back edges: ROOT3 -> ROOT0 and ROOT2 -> ROOT1.
-        let cyclic = vec![rotations[6], rotations[7]];
         Pool {
             ops,
             rotations,
             others,
-            cyclic,
         }
     })
 }
@@ -1944,7 +2373,7 @@ fn pool() -> &'static Pool {
 fn selection() -> impl Strategy<Value = Vec<usize>> {
     let pool = pool();
     (
-        proptest::sample::subsequence(pool.rotations.clone(), 0..=4),
+        proptest::sample::subsequence(pool.rotations.clone(), 0..=5),
         proptest::sample::subsequence(pool.others.clone(), 0..=7),
     )
         .prop_map(|(rotations, others)| [rotations, others].concat())
@@ -1956,12 +2385,13 @@ proptest! {
 
     /// Whatever the operations, whatever the order they are given in (as a
     /// batch, one by one, offered again until stable), the list is the one the
-    /// independent oracle computes from the set.
+    /// independent oracle computes, operation for operation: what is stored,
+    /// the status, the members, the root. Rotations that bring a root back are
+    /// in the pool, and the oracle models their refusal.
     #[test]
     fn insertion_order_irrelevant(chosen in selection()) {
         let pool = pool();
         let given: Vec<SignedDeviceOp> = chosen.iter().map(|&i| pool.ops[i].clone()).collect();
-        let want = oracle(&given, &pinned());
 
         let mut by_pool_order = chosen.clone();
         by_pool_order.sort_unstable();
@@ -1969,31 +2399,27 @@ proptest! {
         let mut backwards = given.clone();
         backwards.reverse();
 
-        let lists = [
-            rebuilt(&given),
-            rebuilt(&sorted),
-            rebuilt(&backwards),
-            offered_until_stable(&given),
-        ];
-        // The back edges (a rotation that brings back a root) are dropped by
-        // the list, which the oracle does not model: with some of them chosen
-        // the lists are only compared with each other. The status, the members
-        // and the root must agree anyway; so must the stored log, unless the
-        // list is forked (it is Compromised in every order, but which of the
-        // two edges of a loop was refused depends on the order).
-        let has_back_edge = chosen.iter().any(|i| pool.cyclic.contains(i));
-        let forked = lists[0].status() == ListStatus::Compromised;
-        for list in &lists {
-            if !has_back_edge {
-                assert_matches_oracle(list, &want);
-            }
-            prop_assert_eq!(list.status(), lists[0].status());
-            prop_assert_eq!(names(list), names(&lists[0]));
-            prop_assert_eq!(list.current_root(), lists[0].current_root());
-            if !(has_back_edge && forked) {
-                // Same stored log, byte for byte, whatever the arrival order.
-                prop_assert!(list.ops() == lists[0].ops());
-            }
+        // A batch is applied in the order of the log, whatever the order it is
+        // given in: the three are the same list, byte for byte.
+        let want_batch = oracle(&in_log_order(&given), &pinned());
+        let batches = [rebuilt(&given), rebuilt(&sorted), rebuilt(&backwards)];
+        for list in &batches {
+            assert_matches_oracle(list, &want_batch);
+            prop_assert!(list.ops() == batches[0].ops());
+        }
+        // One by one, in the order given.
+        let one_by_one = offered_until_stable(&given);
+        assert_matches_oracle(&one_by_one, &oracle(&given, &pinned()));
+
+        // Both routes agree on what matters; and on the stored log as well,
+        // unless the list is forked (it is compromised whatever the route, but
+        // which of two rotations that close a loop was refused depends on the
+        // order of arrival).
+        prop_assert_eq!(one_by_one.status(), batches[0].status());
+        prop_assert_eq!(names(&one_by_one), names(&batches[0]));
+        prop_assert_eq!(one_by_one.current_root(), batches[0].current_root());
+        if batches[0].status() == ListStatus::Ok {
+            prop_assert!(one_by_one.ops() == batches[0].ops());
         }
     }
 }
