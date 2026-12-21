@@ -95,3 +95,15 @@ pub struct SignedDeviceOp { pub account_id: Uuid, pub op: DeviceOp, pub hlc: Hlc
 
 - Update the module docs: the threat model (a stolen device without the master password can do nothing; a malicious relay can only withhold; a leaked master password plus rotate_root by the user ends the attacker's power; a fork means compromise and needs a new genesis), and recovery means a new device list.
 - The Task 10 consequence (controller updates the plan): pairing `confirm` takes `root: &DeviceIdentity` for the Add, and the Welcome carries the pinned root public plus the ops.
+
+## Amendments (after the review of 68204da)
+
+1. **Revocations are monotonic across epochs.** A `Revoke` signed by any root of a linear chain counts, and so does every `revoked` entry of every snapshot on the path. `Add`s stay epoch-scoped: only the tip's `Add`s and the latest snapshot's members count. A holder of a retired root can then only revoke, which is fail-safe. Forcing `Compromised` was already possible.
+2. **Capacity fails closed.** If the applicable stored set would exceed `MAX_DEVICE_OPS`, the list becomes `Compromised`. Both `insert` and `from_ops` do this, and nothing is truncated silently. The outcome is a function of the set.
+3. **Check order:** account → signer is in the chain (one fingerprint lookup) → signature → format. `from_ops` verifies an op only once its signer has entered the chain.
+4. **List identity.** `DeviceList::new(account_id, list_id: [u8;16], root)`. `genesis` draws a random `list_id`. The signed message is `b"sanctum/v2/devop" || serde_json(account_id, list_id, op, hlc, signer)`. A new genesis therefore never inherits old ops, even under the same root. `list_id` travels with the pinned root (in Task 10, the Welcome).
+5. **Documentation.**
+   - The sync layer caps the bytes per op and the ops per batch.
+   - The 1024 revoked ids accumulate over the list's lifetime. Past that, the user starts a new genesis.
+   - Replay costs O(n·k) in the worst case, where k is the number of rotations.
+   - Use neutral wording ("the attacker", "they").
