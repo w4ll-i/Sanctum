@@ -6,14 +6,19 @@
 //! ```text
 //! account_key ──seal──▶ wrapped_item_key   AAD: b"sanctum/v2/itemkey" || id
 //! item_key    ──seal──▶ blob               AAD: b"sanctum/v2/item" || id || hlc
+//!                                               || prev_marker || deleted_byte
 //!                       (blob plaintext = the item as JSON)
 //! ```
 //!
-//! `id` is the item's 16 UUID bytes and `hlc` is [`Hlc::to_bytes`] (28 bytes),
-//! so the AADs are exactly:
+//! `id` is the item's 16 UUID bytes and `hlc` is [`Hlc::to_bytes`] (28 bytes).
+//! `prev_marker` is `0x00` when the item has no previous version, else `0x01`
+//! followed by the previous `hlc` (28 bytes). `deleted_byte` is `0x00` for a
+//! live item and `0x01` for a tombstone. So the AADs are exactly:
 //!
 //! - key: `b"sanctum/v2/itemkey" || id` (34 bytes)
-//! - blob: `b"sanctum/v2/item" || id || hlc` (59 bytes)
+//! - blob: `b"sanctum/v2/item" || id || hlc || 0x00 || 0x00` (61 bytes) or
+//!   `... || hlc || 0x01 || prev_hlc || 0x00` (89 bytes) for a live item, with
+//!   a final `0x01` for a tombstone
 //!
 //! What the bindings buy:
 //!
@@ -22,14 +27,24 @@
 //! - A blob cannot be replayed under a newer (or any other) timestamp: it is
 //!   bound to the `hlc` it was written with, so an old version cannot be
 //!   passed off as the latest one.
+//! - The lineage (`prev_hlc`) cannot be rewritten, erased or invented by
+//!   whoever stores the data: it is part of the AAD, so faking or hiding a
+//!   conflict fails authentication.
+//! - A live item cannot be declared deleted, nor a tombstone declared live:
+//!   `deleted` is part of the AAD too.
 //! - Rotating the account key only re-wraps the 32-byte item keys
-//!   ([`rewrap_item_key`]); blobs are never re-encrypted.
+//!   ([`rewrap_item_key`]); the blobs of live items are never re-encrypted.
 //!
-//! `prev_hlc` (the version this one replaced) and `deleted` are **not**
-//! authenticated by the AEAD: they are sync metadata.
+//! # Tombstones
 //!
 //! A deleted item is a *tombstone* ([`tombstone`]): it keeps its id and
-//! timestamps (so the deletion synchronizes) but holds no content.
+//! timestamps (so the deletion synchronizes) but holds no content and no item
+//! key. Its blob seals an **empty** plaintext under a *tombstone key*,
+//! `HKDF(account_key, "sanctum/v2/tombstone")`, with the AAD above. Only a
+//! holder of the account key can therefore produce a valid tombstone, so a
+//! server cannot delete items by forging deletions; [`verify_item`] checks
+//! this for live items and tombstones alike, without decrypting any content.
+//! Rotating the account key re-seals the tombstone under the new one.
 
 use std::io;
 
@@ -39,11 +54,13 @@ use zeroize::Zeroizing;
 
 use super::model::{Icon, Item, MAX_CUSTOM_ICON_BYTES};
 use crate::aead::{open, seal};
+use crate::kdf::hkdf32;
 use crate::sync::hlc::Hlc;
 use crate::{CoreError, SecretKey32};
 
 const BLOB_AAD_PREFIX: &[u8] = b"sanctum/v2/item";
 const KEY_AAD_PREFIX: &[u8] = b"sanctum/v2/itemkey";
+const TOMBSTONE_KEY_INFO: &[u8] = b"sanctum/v2/tombstone";
 
 /// An encrypted vault item, as stored and synchronized.
 ///
@@ -53,14 +70,16 @@ pub struct EncryptedItem {
     pub id: Uuid,
     /// Timestamp of this version.
     pub hlc: Hlc,
-    /// Timestamp of the version this one replaced, if any.
+    /// Timestamp of the version this one replaced, if any. Authenticated (part
+    /// of the blob's AAD).
     pub prev_hlc: Option<Hlc>,
-    /// `true` for a tombstone.
+    /// `true` for a tombstone. Authenticated (part of the blob's AAD).
     pub deleted: bool,
     /// The item key, wrapped under the account key. Empty for a tombstone.
     #[serde(with = "crate::encoding::base64_bytes")]
     pub wrapped_item_key: Vec<u8>,
-    /// The item as JSON, sealed under the item key. Empty for a tombstone.
+    /// The item as JSON, sealed under the item key; for a tombstone, an empty
+    /// plaintext sealed under the tombstone key.
     #[serde(with = "crate::encoding::base64_bytes")]
     pub blob: Vec<u8>,
 }
@@ -90,7 +109,11 @@ pub fn encrypt_item(
 
     let json = item_to_json(item)?;
     let item_key = SecretKey32::random();
-    let blob = seal(&item_key, &json, &blob_aad(&item.id, &hlc));
+    let blob = seal(
+        &item_key,
+        &json,
+        &blob_aad(&item.id, &hlc, prev_hlc.as_ref(), false),
+    );
     let wrapped_item_key = seal(account_key, item_key.expose(), &key_aad(&item.id));
 
     Ok(EncryptedItem {
@@ -103,17 +126,62 @@ pub fn encrypt_item(
     })
 }
 
-/// A tombstone: the record that item `id` was deleted at `hlc`. It has no
-/// content (`blob` and `wrapped_item_key` are empty).
-pub fn tombstone(id: Uuid, hlc: Hlc, prev_hlc: Option<Hlc>) -> EncryptedItem {
+/// A tombstone: the record that item `id` was deleted at `hlc`.
+///
+/// It has no content and no item key (`wrapped_item_key` is empty). Its blob
+/// is an empty plaintext sealed under a key derived from `account_key`, bound
+/// to `id`, `hlc`, `prev_hlc` and `deleted = true`: without the account key
+/// nobody can build one that [`verify_item`] accepts.
+pub fn tombstone(
+    account_key: &SecretKey32,
+    id: Uuid,
+    hlc: Hlc,
+    prev_hlc: Option<Hlc>,
+) -> EncryptedItem {
     EncryptedItem {
         id,
         hlc,
         prev_hlc,
         deleted: true,
         wrapped_item_key: Vec::new(),
-        blob: Vec::new(),
+        blob: seal(
+            &tombstone_key(account_key),
+            b"",
+            &blob_aad(&id, &hlc, prev_hlc.as_ref(), true),
+        ),
     }
+}
+
+/// Checks that `e` is authentic, without returning its content.
+///
+/// - A live item: its item key unwraps under `account_key` and its blob
+///   authenticates (the plaintext is discarded).
+/// - A tombstone: it has no wrapped key, and its blob authenticates under the
+///   tombstone key with an empty plaintext.
+///
+/// Either way `id`, `hlc`, `prev_hlc` and `deleted` are all covered: changing
+/// any of them, or fabricating the record without the account key, fails.
+///
+/// # Errors
+///
+/// - [`CoreError::Decrypt`] if authentication fails.
+/// - [`CoreError::Malformed`] for a structural problem: a tombstone that
+///   carries a wrapped key or content, a live item with a missing or
+///   truncated key or blob.
+pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), CoreError> {
+    if e.deleted {
+        if !e.wrapped_item_key.is_empty() {
+            return Err(CoreError::Malformed("tombstone carries a key".into()));
+        }
+        let content = open(&tombstone_key(account_key), &e.blob, &e.aad())?;
+        if !content.is_empty() {
+            return Err(CoreError::Malformed("tombstone carries content".into()));
+        }
+    } else {
+        let item_key = unwrap_item_key(account_key, e)?;
+        open(&item_key, &e.blob, &e.aad())?;
+    }
+    Ok(())
 }
 
 /// Decrypts an item.
@@ -126,13 +194,16 @@ pub fn tombstone(id: Uuid, hlc: Hlc, prev_hlc: Option<Hlc>) -> EncryptedItem {
 ///   than the envelope.
 /// - [`CoreError::Decrypt`] if authentication fails: wrong account key, or a
 ///   blob or key that was altered, moved to another item, or given another
-///   `hlc`.
+///   `hlc` or `prev_hlc`.
+///
+/// A live item that is passed off as deleted (or the reverse) is refused too:
+/// the first with `Malformed("tombstone")`, the second at authentication.
 pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item, CoreError> {
     if e.deleted {
         return Err(CoreError::Malformed("tombstone".into()));
     }
     let item_key = unwrap_item_key(account_key, e)?;
-    let json = open(&item_key, &e.blob, &blob_aad(&e.id, &e.hlc))?;
+    let json = open(&item_key, &e.blob, &e.aad())?;
 
     // A fixed message: serde_json errors can quote the offending value.
     let item: Item = serde_json::from_slice(&json)
@@ -145,23 +216,29 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
     Ok(item)
 }
 
-/// Re-wraps the item key of `e` from `old` to `new` (account key rotation).
+/// Re-wraps `e` from the account key `old` to `new` (account key rotation).
 ///
-/// Neither `blob` nor `hlc` (nor anything else but `wrapped_item_key`) changes.
-/// A tombstone has no key and is returned unchanged, so a rotation can run over
-/// every stored item.
+/// - A live item: only `wrapped_item_key` changes; `blob`, `hlc` and the rest
+///   are untouched.
+/// - A tombstone: it is checked under `old`, then sealed again under `new`
+///   (same `id`, `hlc`, `prev_hlc`), so that it still verifies after the
+///   rotation. A forged tombstone is refused rather than blessed with the new
+///   key.
 ///
 /// # Errors
 ///
-/// - [`CoreError::Decrypt`] if `old` does not unwrap the key.
-/// - [`CoreError::Malformed`] if the unwrapped key is not 32 bytes.
+/// - [`CoreError::Decrypt`] if `old` does not unwrap the key (or authenticate
+///   the tombstone).
+/// - [`CoreError::Malformed`] if the unwrapped key is not 32 bytes, or the
+///   tombstone is malformed.
 pub fn rewrap_item_key(
     old: &SecretKey32,
     new: &SecretKey32,
     e: &EncryptedItem,
 ) -> Result<EncryptedItem, CoreError> {
     if e.deleted {
-        return Ok(e.clone());
+        verify_item(old, e)?;
+        return Ok(tombstone(new, e.id, e.hlc, e.prev_hlc));
     }
     let item_key = unwrap_item_key(old, e)?;
     Ok(EncryptedItem {
@@ -178,13 +255,37 @@ pub fn rewrap_item_key(
 // Internals
 // ---------------------------------------------------------------------------
 
-/// `b"sanctum/v2/item" || id || hlc`.
-fn blob_aad(id: &Uuid, hlc: &Hlc) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(BLOB_AAD_PREFIX.len() + 16 + Hlc::ENCODED_LEN);
+/// The AAD of every blob, live or tombstone, for sealing and opening alike:
+/// `b"sanctum/v2/item" || id || hlc || prev_marker || deleted_byte`, where
+/// `prev_marker` is `0x00` without a previous hlc, else `0x01 || prev_hlc`, and
+/// `deleted_byte` is `0x00` (live) or `0x01` (tombstone).
+fn blob_aad(id: &Uuid, hlc: &Hlc, prev_hlc: Option<&Hlc>, deleted: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(BLOB_AAD_PREFIX.len() + 16 + Hlc::ENCODED_LEN * 2 + 2);
     aad.extend_from_slice(BLOB_AAD_PREFIX);
     aad.extend_from_slice(id.as_bytes());
     aad.extend_from_slice(&hlc.to_bytes());
+    match prev_hlc {
+        None => aad.push(0x00),
+        Some(prev) => {
+            aad.push(0x01);
+            aad.extend_from_slice(&prev.to_bytes());
+        }
+    }
+    aad.push(u8::from(deleted));
     aad
+}
+
+impl EncryptedItem {
+    /// The blob AAD of this record as stored.
+    fn aad(&self) -> Vec<u8> {
+        blob_aad(&self.id, &self.hlc, self.prev_hlc.as_ref(), self.deleted)
+    }
+}
+
+/// The key under which tombstones are sealed: only the account key holder can
+/// derive it.
+fn tombstone_key(account_key: &SecretKey32) -> SecretKey32 {
+    hkdf32(account_key.expose(), TOMBSTONE_KEY_INFO)
 }
 
 /// `b"sanctum/v2/itemkey" || id`.

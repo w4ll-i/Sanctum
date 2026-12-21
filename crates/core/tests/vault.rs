@@ -2,11 +2,12 @@ use std::time::Instant;
 
 use sanctum_core::aead::seal;
 use sanctum_core::identity::DeviceId;
+use sanctum_core::kdf::hkdf32;
 use sanctum_core::sync::hlc::Hlc;
 use sanctum_core::vault::{
-    decrypt_item, encrypt_item, rewrap_item_key, tombstone, CardData, CustomField, EncryptedItem,
-    FolderData, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData, PasswordHistoryEntry,
-    MAX_CUSTOM_ICON_BYTES,
+    decrypt_item, encrypt_item, rewrap_item_key, tombstone, verify_item, CardData, CustomField,
+    EncryptedItem, FolderData, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
+    PasswordHistoryEntry, MAX_CUSTOM_ICON_BYTES,
 };
 use sanctum_core::{CoreError, SecretKey32};
 use uuid::Uuid;
@@ -133,14 +134,28 @@ fn account_key() -> SecretKey32 {
     SecretKey32::random()
 }
 
-/// `b"sanctum/v2/item" || id || wall_ms(be) || counter(be) || device`, spelled out here
-/// independently of the implementation.
-fn blob_aad(id: Uuid, hlc: &Hlc) -> Vec<u8> {
+fn hlc_bytes(hlc: &Hlc) -> Vec<u8> {
+    let mut bytes = hlc.wall_ms.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&hlc.counter.to_be_bytes());
+    bytes.extend_from_slice(&hlc.device.0);
+    bytes
+}
+
+/// `b"sanctum/v2/item" || id || hlc || prev_marker || deleted_byte`, spelled out here
+/// independently of the implementation. `prev_marker` is `0x00` without a previous hlc, else
+/// `0x01 || prev_hlc`; `deleted_byte` is `0x00` for a live item and `0x01` for a tombstone.
+fn blob_aad(id: Uuid, hlc: &Hlc, prev_hlc: Option<&Hlc>, deleted: bool) -> Vec<u8> {
     let mut aad = b"sanctum/v2/item".to_vec();
     aad.extend_from_slice(id.as_bytes());
-    aad.extend_from_slice(&hlc.wall_ms.to_be_bytes());
-    aad.extend_from_slice(&hlc.counter.to_be_bytes());
-    aad.extend_from_slice(&hlc.device.0);
+    aad.extend_from_slice(&hlc_bytes(hlc));
+    match prev_hlc {
+        None => aad.push(0x00),
+        Some(prev) => {
+            aad.push(0x01);
+            aad.extend_from_slice(&hlc_bytes(prev));
+        }
+    }
+    aad.push(u8::from(deleted));
     aad
 }
 
@@ -155,6 +170,7 @@ fn manual_envelope(
     account_key: &SecretKey32,
     envelope_id: Uuid,
     hlc: Hlc,
+    prev_hlc: Option<Hlc>,
     item_key_bytes: &[u8],
     item_json: &[u8],
 ) -> EncryptedItem {
@@ -166,10 +182,14 @@ fn manual_envelope(
     EncryptedItem {
         id: envelope_id,
         hlc,
-        prev_hlc: None,
+        prev_hlc,
         deleted: false,
         wrapped_item_key: seal(account_key, item_key_bytes, &key_aad(envelope_id)),
-        blob: seal(&blob_key, item_json, &blob_aad(envelope_id, &hlc)),
+        blob: seal(
+            &blob_key,
+            item_json,
+            &blob_aad(envelope_id, &hlc, prev_hlc.as_ref(), false),
+        ),
     }
 }
 
@@ -288,8 +308,42 @@ fn envelope_follows_the_documented_aad_layout() {
     let h = hlc(77, 3, 4);
     let item_key = [0x42u8; 32];
     let json = serde_json::to_vec(&item).unwrap();
-    let envelope = manual_envelope(&key, item.id, h, &item_key, &json);
-    assert_eq!(decrypt_item(&key, &envelope).unwrap(), item);
+    for prev in [None, Some(hlc(70, 9, 5))] {
+        let envelope = manual_envelope(&key, item.id, h, prev, &item_key, &json);
+        assert_eq!(decrypt_item(&key, &envelope).unwrap(), item);
+        verify_item(&key, &envelope).unwrap();
+    }
+}
+
+#[test]
+fn tombstone_follows_the_documented_layout() {
+    let key = account_key();
+    let id = uuid(5);
+    let h = hlc(77, 3, 4);
+    for prev in [None, Some(hlc(70, 9, 5))] {
+        // Sealed by hand: empty plaintext under HKDF(account_key, "sanctum/v2/tombstone"), with the
+        // blob AAD whose last byte is 0x01.
+        let tombstone_key = hkdf32(key.expose(), b"sanctum/v2/tombstone");
+        let by_hand = EncryptedItem {
+            id,
+            hlc: h,
+            prev_hlc: prev,
+            deleted: true,
+            wrapped_item_key: Vec::new(),
+            blob: seal(&tombstone_key, b"", &blob_aad(id, &h, prev.as_ref(), true)),
+        };
+        verify_item(&key, &by_hand).unwrap();
+
+        // And what the library produces opens with the same key and AAD.
+        let built = tombstone(&key, id, h, prev);
+        let opened = sanctum_core::aead::open(
+            &tombstone_key,
+            &built.blob,
+            &blob_aad(id, &h, prev.as_ref(), true),
+        )
+        .unwrap();
+        assert!(opened.is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +436,7 @@ fn envelope_id_must_match_inner_item_id() {
     let item = login_item(1);
     let json = serde_json::to_vec(&item).unwrap();
     // Authentic envelope (correct AAD for id 2) whose JSON says id 1.
-    let envelope = manual_envelope(&key, uuid(2), hlc(1, 0, 1), &[7u8; 32], &json);
+    let envelope = manual_envelope(&key, uuid(2), hlc(1, 0, 1), None, &[7u8; 32], &json);
     assert!(matches!(
         decrypt_item(&key, &envelope),
         Err(CoreError::Malformed(_))
@@ -394,7 +448,7 @@ fn unwrapped_item_key_must_be_32_bytes() {
     let key = account_key();
     let item = login_item(1);
     let json = serde_json::to_vec(&item).unwrap();
-    let envelope = manual_envelope(&key, item.id, hlc(1, 0, 1), &[7u8; 16], &json);
+    let envelope = manual_envelope(&key, item.id, hlc(1, 0, 1), None, &[7u8; 16], &json);
     assert!(matches!(
         decrypt_item(&key, &envelope),
         Err(CoreError::Malformed(_))
@@ -412,6 +466,7 @@ fn authentic_but_non_item_json_is_malformed_without_leaking() {
         &key,
         uuid(1),
         hlc(1, 0, 1),
+        None,
         &[7u8; 32],
         br#"{"id":"not-a-uuid","secret":"leaky-secret-value"}"#,
     );
@@ -433,7 +488,13 @@ fn garbage_blob_and_key_never_panic() {
             blob: vec![0xAA; len],
         };
         assert!(decrypt_item(&key, &e).is_err());
+        assert!(verify_item(&key, &e).is_err());
         assert!(rewrap_item_key(&key, &account_key(), &e).is_err());
+
+        let t = EncryptedItem { deleted: true, ..e };
+        assert!(decrypt_item(&key, &t).is_err());
+        assert!(verify_item(&key, &t).is_err());
+        assert!(rewrap_item_key(&key, &account_key(), &t).is_err());
     }
 }
 
@@ -471,11 +532,31 @@ fn rewrap_then_decrypt_with_new_key() {
 }
 
 #[test]
-fn rewrapping_a_tombstone_leaves_it_unchanged() {
-    let t = tombstone(uuid(1), hlc(5, 0, 1), None);
+fn tombstone_verifies_after_rewrap() {
+    let old = account_key();
+    let new = account_key();
+    let prev = hlc(4, 0, 1);
+    let t = tombstone(&old, uuid(1), hlc(5, 0, 1), Some(prev));
+    verify_item(&old, &t).unwrap();
+
+    let rewrapped = rewrap_item_key(&old, &new, &t).unwrap();
+
+    // Same record, sealed again under the new account key.
+    assert_eq!(rewrapped.id, t.id);
+    assert_eq!(rewrapped.hlc, t.hlc);
+    assert_eq!(rewrapped.prev_hlc, t.prev_hlc);
+    assert!(rewrapped.deleted);
+    assert!(rewrapped.wrapped_item_key.is_empty());
+    verify_item(&new, &rewrapped).unwrap();
+    assert_eq!(verify_item(&old, &rewrapped), Err(CoreError::Decrypt));
+}
+
+#[test]
+fn rewrapping_a_forged_tombstone_fails() {
+    let forged = tombstone(&account_key(), uuid(1), hlc(5, 0, 1), None);
     assert_eq!(
-        rewrap_item_key(&account_key(), &account_key(), &t).unwrap(),
-        t
+        rewrap_item_key(&account_key(), &account_key(), &forged).unwrap_err(),
+        CoreError::Decrypt
     );
 }
 
@@ -485,20 +566,190 @@ fn rewrapping_a_tombstone_leaves_it_unchanged() {
 
 #[test]
 fn tombstone_has_no_content() {
+    let key = account_key();
     let h = hlc(8, 2, 3);
     let prev = hlc(7, 0, 3);
-    let t = tombstone(uuid(1), h, Some(prev));
+    let t = tombstone(&key, uuid(1), h, Some(prev));
     assert_eq!(t.id, uuid(1));
     assert_eq!(t.hlc, h);
     assert_eq!(t.prev_hlc, Some(prev));
     assert!(t.deleted);
-    assert!(t.blob.is_empty());
     assert!(t.wrapped_item_key.is_empty());
+    // The blob seals an empty plaintext: header (2) + nonce (24) + tag (16), nothing else.
+    assert_eq!(t.blob.len(), 42);
 
     assert_eq!(
-        decrypt_item(&account_key(), &t).unwrap_err(),
+        decrypt_item(&key, &t).unwrap_err(),
         CoreError::Malformed("tombstone".into())
     );
+}
+
+// ---------------------------------------------------------------------------
+// Authenticity of tombstones, prev_hlc and the deleted flag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verify_item_accepts_valid_live_and_tombstone() {
+    let key = account_key();
+    let live = encrypt_item(&key, &login_item(1), hlc(5, 0, 1), Some(hlc(4, 0, 2))).unwrap();
+    let first = encrypt_item(&key, &login_item(2), hlc(5, 0, 1), None).unwrap();
+    let dead = tombstone(&key, uuid(3), hlc(6, 0, 1), Some(hlc(5, 0, 1)));
+    let dead_first = tombstone(&key, uuid(4), hlc(6, 0, 1), None);
+    for e in [&live, &first, &dead, &dead_first] {
+        verify_item(&key, e).unwrap();
+    }
+    // A wrong key is rejected for both.
+    assert_eq!(verify_item(&account_key(), &live), Err(CoreError::Decrypt));
+    assert_eq!(verify_item(&account_key(), &dead), Err(CoreError::Decrypt));
+}
+
+#[test]
+fn forged_tombstone_without_key_fails_verify() {
+    let key = account_key();
+    // A server (or anyone without the account key) fabricates a deletion of a real item.
+    let forged = tombstone(&account_key(), uuid(1), hlc(99, 0, 1), None);
+    assert_eq!(verify_item(&key, &forged), Err(CoreError::Decrypt));
+
+    // Hand-made forgery: right shape and right AAD, but a key it made up.
+    let guessed_key = SecretKey32::from_bytes([0u8; 32]);
+    let by_hand = EncryptedItem {
+        id: uuid(1),
+        hlc: hlc(99, 0, 1),
+        prev_hlc: None,
+        deleted: true,
+        wrapped_item_key: Vec::new(),
+        blob: seal(
+            &guessed_key,
+            b"",
+            &blob_aad(uuid(1), &hlc(99, 0, 1), None, true),
+        ),
+    };
+    assert_eq!(verify_item(&key, &by_hand), Err(CoreError::Decrypt));
+
+    // Empty or junk blobs are no better.
+    for blob in [Vec::new(), vec![0u8; 42], vec![0xFF; 100]] {
+        let junk = EncryptedItem {
+            blob,
+            ..by_hand.clone()
+        };
+        assert!(verify_item(&key, &junk).is_err());
+    }
+}
+
+#[test]
+fn genuine_tombstone_cannot_be_moved_or_replayed() {
+    let key = account_key();
+    let t = tombstone(&key, uuid(1), hlc(5, 0, 1), Some(hlc(4, 0, 1)));
+
+    // Onto another item id.
+    let other_id = EncryptedItem {
+        id: uuid(2),
+        ..t.clone()
+    };
+    assert_eq!(verify_item(&key, &other_id), Err(CoreError::Decrypt));
+
+    // Under another timestamp, or another previous timestamp (or none).
+    for changed in [
+        EncryptedItem {
+            hlc: hlc(6, 0, 1),
+            ..t.clone()
+        },
+        EncryptedItem {
+            prev_hlc: Some(hlc(3, 0, 1)),
+            ..t.clone()
+        },
+        EncryptedItem {
+            prev_hlc: None,
+            ..t.clone()
+        },
+    ] {
+        assert_eq!(verify_item(&key, &changed), Err(CoreError::Decrypt));
+    }
+
+    // A tombstone must not carry a key.
+    let with_key = EncryptedItem {
+        wrapped_item_key: vec![1, 2, 3],
+        ..t.clone()
+    };
+    assert!(matches!(
+        verify_item(&key, &with_key),
+        Err(CoreError::Malformed(_))
+    ));
+
+    verify_item(&key, &t).unwrap();
+}
+
+#[test]
+fn tampered_prev_hlc_fails_decrypt() {
+    let key = account_key();
+    let prev = hlc(4, 0, 1);
+    let good = encrypt_item(&key, &login_item(1), hlc(5, 0, 1), Some(prev)).unwrap();
+    assert!(decrypt_item(&key, &good).is_ok());
+
+    // Rewritten, erased, or invented previous timestamp.
+    for tampered in [
+        Some(hlc(3, 0, 1)),
+        Some(hlc(4, 1, 1)),
+        Some(hlc(4, 0, 2)),
+        None,
+    ] {
+        let e = EncryptedItem {
+            prev_hlc: tampered,
+            ..good.clone()
+        };
+        assert_eq!(decrypt_item(&key, &e).unwrap_err(), CoreError::Decrypt);
+        assert_eq!(verify_item(&key, &e), Err(CoreError::Decrypt));
+    }
+
+    let first = encrypt_item(&key, &login_item(1), hlc(5, 0, 1), None).unwrap();
+    let invented = EncryptedItem {
+        prev_hlc: Some(prev),
+        ..first
+    };
+    assert_eq!(
+        decrypt_item(&key, &invented).unwrap_err(),
+        CoreError::Decrypt
+    );
+}
+
+#[test]
+fn flipped_deleted_flag_fails() {
+    let key = account_key();
+
+    // A live item declared deleted: refused, whether the server keeps or blanks its wrapped key.
+    let live = encrypt_item(&key, &login_item(1), hlc(5, 0, 1), None).unwrap();
+    let as_deleted = EncryptedItem {
+        deleted: true,
+        ..live.clone()
+    };
+    assert!(decrypt_item(&key, &as_deleted).is_err());
+    assert!(verify_item(&key, &as_deleted).is_err());
+    let blanked = EncryptedItem {
+        deleted: true,
+        wrapped_item_key: Vec::new(),
+        ..live.clone()
+    };
+    assert_eq!(verify_item(&key, &blanked), Err(CoreError::Decrypt));
+
+    // A tombstone declared live: refused, also when the server dresses it with the wrapped key of
+    // an earlier live version of the same item.
+    let t = tombstone(&key, uuid(1), hlc(6, 0, 1), Some(hlc(5, 0, 1)));
+    let as_live = EncryptedItem {
+        deleted: false,
+        ..t.clone()
+    };
+    assert!(decrypt_item(&key, &as_live).is_err());
+    assert!(verify_item(&key, &as_live).is_err());
+    let resurrected = EncryptedItem {
+        deleted: false,
+        wrapped_item_key: live.wrapped_item_key.clone(),
+        ..t
+    };
+    assert_eq!(
+        decrypt_item(&key, &resurrected).unwrap_err(),
+        CoreError::Decrypt
+    );
+    assert_eq!(verify_item(&key, &resurrected), Err(CoreError::Decrypt));
 }
 
 // ---------------------------------------------------------------------------
