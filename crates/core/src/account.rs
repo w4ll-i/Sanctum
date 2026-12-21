@@ -22,13 +22,15 @@
 //!
 //! # The `auth_key` only comes out of an account
 //!
-//! The sub-key derivation of [`kdf`](crate::kdf) is crate-private. An
-//! `auth_key` is therefore only ever returned inside an [`UnlockedAccount`],
-//! and one is only built after the account key has been unwrapped
-//! ([`unlock`], [`recover`], [`rotate_account_key`]) or freshly created
-//! ([`create_account`], [`change_password`]). Nobody can derive an `auth_key`
-//! from a password alone and present it to a server without first proving that
-//! the password opens the bundle.
+//! The crate's account API never hands out an `auth_key` without a successful
+//! unwrap (or an existing [`UnlockedAccount`]): one is only built after the
+//! account key has been unwrapped ([`unlock`], [`recover`],
+//! [`rotate_account_key`]) or freshly created ([`create_account`],
+//! [`change_password`]). The sub-key derivation of [`kdf`](crate::kdf) is
+//! crate-private, but its primitives ([`derive_master_key`], [`hkdf32`]) are
+//! public, so this is an API convention, not a cryptographic barrier: callers
+//! must obtain the `auth_key` from the account functions and never derive it
+//! separately.
 //!
 //! # Preconditions shared by the functions taking an [`UnlockedAccount`]
 //!
@@ -39,7 +41,6 @@
 //! Keep `acc` and `bundle` in step: always replace both by the pair a function
 //! returns.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -69,16 +70,16 @@ pub struct AccountBundle {
     /// Identifier of the account, bound into both wraps.
     pub account_id: Uuid,
     /// Argon2id salt, random per password.
-    #[serde(with = "base64_array32")]
+    #[serde(with = "crate::encoding::base64_array")]
     pub salt: [u8; 32],
     /// Argon2id cost used with `salt`.
     pub kdf: KdfParams,
     /// The account key sealed under the password-derived wrap key.
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "crate::encoding::base64_bytes")]
     pub wrapped_account_key: Vec<u8>,
     /// The account key sealed under the recovery code, if one was issued. May
     /// be `null` or omitted in JSON (both mean no recovery key).
-    #[serde(default, with = "base64_option_bytes")]
+    #[serde(default, with = "crate::encoding::base64_option_bytes")]
     pub recovery_wrapped_account_key: Option<Vec<u8>>,
 }
 
@@ -516,69 +517,6 @@ fn symbol_value(ch: char) -> Option<u32> {
         .iter()
         .position(|&candidate| char::from(candidate) == symbol)?;
     u32::try_from(index).ok()
-}
-
-// ---------------------------------------------------------------------------
-// serde: binary fields as URL-safe base64 without padding
-// ---------------------------------------------------------------------------
-
-fn encode_base64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn decode_base64<E: serde::de::Error>(text: &str) -> Result<Vec<u8>, E> {
-    URL_SAFE_NO_PAD
-        .decode(text)
-        .map_err(|_| E::custom("invalid base64url (unpadded) string"))
-}
-
-mod base64_array32 {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(value: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&super::encode_base64(value))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
-        let bytes = super::decode_base64(&String::deserialize(deserializer)?)?;
-        bytes
-            .try_into()
-            .map_err(|_| D::Error::custom("expected exactly 32 bytes"))
-    }
-}
-
-mod base64_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&super::encode_base64(value))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        super::decode_base64(&String::deserialize(deserializer)?)
-    }
-}
-
-mod base64_option_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(bytes) => serializer.serialize_some(&super::encode_base64(bytes)),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        Option::<String>::deserialize(deserializer)?
-            .map(|text| super::decode_base64(&text))
-            .transpose()
-    }
 }
 
 #[cfg(test)]

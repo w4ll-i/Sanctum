@@ -3,7 +3,9 @@
 
 pub mod account;
 pub mod aead;
+mod encoding;
 pub mod error;
+pub mod identity;
 pub mod kdf;
 pub mod secret;
 
