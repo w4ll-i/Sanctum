@@ -345,38 +345,46 @@ fn verify_rejects_a_malformed_public_key() {
     ));
 }
 
+/// Random bytes whose length is usually exactly `exact` (so that the parsers
+/// get past the length check and meet garbage), sometimes slightly off.
+fn bytes_near(exact: usize) -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![3 => Just(exact), 1 => 0..exact + 200]
+        .prop_flat_map(|len| proptest::collection::vec(any::<u8>(), len))
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
     fn verify_never_panics_on_garbage(
         x25519 in any::<[u8; 32]>(),
         ed25519 in any::<[u8; 32]>(),
-        ek in proptest::collection::vec(any::<u8>(), 0..8),
-        vk_garbage in any::<u8>(),
-        ed_sig in proptest::collection::vec(any::<u8>(), 0..130),
-        dsa_sig_len in prop_oneof![Just(MLDSA65_SIG_LEN), 0..4000usize],
-        dsa_sig_byte in any::<u8>(),
+        ek in bytes_near(MLKEM768_EK_LEN),
+        vk in bytes_near(MLDSA65_VK_LEN),
+        ed_sig in bytes_near(ED25519_SIG_LEN),
+        dsa_sig in bytes_near(MLDSA65_SIG_LEN),
     ) {
-        let candidates = [
-            // Wrong lengths everywhere.
-            DevicePublic { x25519, mlkem768_ek: ek.clone(), ed25519, mldsa65_vk: Vec::new() },
-            // Right lengths, garbage contents.
-            DevicePublic {
-                x25519,
-                mlkem768_ek: vec![vk_garbage; MLKEM768_EK_LEN],
-                ed25519,
-                mldsa65_vk: vec![vk_garbage; MLDSA65_VK_LEN],
-            },
-        ];
-        let sig = HybridSignature { ed25519: ed_sig, mldsa65: vec![dsa_sig_byte; dsa_sig_len] };
-        for candidate in candidates {
+        let garbage = DevicePublic { x25519, mlkem768_ek: ek, ed25519, mldsa65_vk: vk };
+        // A valid public key, so that the signature parsers also run.
+        let valid = identity(40).public();
+        let sig = HybridSignature { ed25519: ed_sig, mldsa65: dsa_sig };
+        for candidate in [garbage, valid] {
             prop_assert!(candidate.verify(b"msg", &sig).is_err());
             // Whatever the outcome, none of these may panic.
             let _ = candidate.validate();
             let _ = hybrid_encapsulate(&candidate, b"context");
             let _ = candidate.fingerprint_text();
         }
+    }
+
+    #[test]
+    fn decapsulate_never_panics_on_garbage(
+        x25519_eph in any::<[u8; 32]>(),
+        mlkem768_ct in bytes_near(MLKEM768_CT_LEN),
+    ) {
+        let ct = HybridCiphertext { x25519_eph, mlkem768_ct };
+        // Ok (implicit rejection) or Malformed, never a panic.
+        let _ = identity(41).decapsulate(&ct, b"context");
     }
 }
 
@@ -587,13 +595,20 @@ fn json_roundtrip_uses_base64url_strings() {
         serde_json::from_str::<HybridCiphertext>(&ct_json).unwrap(),
         ct
     );
+}
 
-    let device_id = public.id();
-    let id_json = serde_json::to_string(&device_id).unwrap();
-    assert_eq!(
-        serde_json::from_str::<DeviceId>(&id_json).unwrap(),
-        device_id
-    );
+#[test]
+fn device_id_json_is_base64url_string() {
+    let device_id = identity(30).public().id();
+    let json = serde_json::to_value(device_id).unwrap();
+    let text = json.as_str().expect("a JSON string");
+    assert_eq!(text.len(), 22); // 16 bytes, unpadded
+    assert!(Regex::new(r"^[A-Za-z0-9_-]{22}$").unwrap().is_match(text));
+    assert_eq!(serde_json::from_value::<DeviceId>(json).unwrap(), device_id);
+
+    // Wrong length and padding are refused.
+    assert!(serde_json::from_str::<DeviceId>("\"AAAA\"").is_err());
+    assert!(serde_json::from_str::<DeviceId>("\"AAAAAAAAAAAAAAAAAAAAAA==\"").is_err());
 }
 
 #[test]

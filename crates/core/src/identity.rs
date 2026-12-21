@@ -89,15 +89,10 @@ use ml_kem::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey as XPublicKey, SharedSecret, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::kdf::hkdf32;
 use crate::{CoreError, SecretKey32};
-
-/// Length of an ML-KEM-768 encapsulation key.
-const MLKEM768_EK_LEN: usize = 1184;
-/// Length of an ML-DSA-65 verifying key.
-const MLDSA65_VK_LEN: usize = 1952;
 
 const INFO_X25519: &[u8] = b"sanctum/v2/dev/x25519";
 const INFO_MLKEM_D: &[u8] = b"sanctum/v2/dev/mlkem-d";
@@ -117,9 +112,9 @@ const KEM_INFO_PREFIX: &[u8] = b"sanctum/v2/kem";
 
 /// Identifier of a device: the first 16 bytes of its fingerprint.
 ///
-/// Serialized as a JSON array of 16 numbers.
+/// In JSON, a URL-safe base64 string without padding (22 characters).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct DeviceId(pub [u8; 16]);
+pub struct DeviceId(#[serde(with = "crate::encoding::base64_array")] pub [u8; 16]);
 
 /// The four public keys of a device. Safe to publish and synchronize.
 ///
@@ -188,6 +183,10 @@ impl DevicePublic {
     /// [`id`](Self::id). (Every X25519 string is a valid key; a small-order one
     /// is refused when it is used, by [`hybrid_encapsulate`].)
     ///
+    /// [`verify`](Self::verify) and [`hybrid_encapsulate`] do **not** call this:
+    /// they make targeted checks only (the lengths of both long keys, plus
+    /// decoding of the keys they actually use), so each pays for what it needs.
+    ///
     /// # Errors
     ///
     /// [`CoreError::Malformed`] if any of the keys is invalid.
@@ -226,26 +225,30 @@ impl DevicePublic {
         }
     }
 
+    /// The lengths of the two long keys (the other two have a fixed size by
+    /// construction). The only place where these lengths are checked.
     fn check_lengths(&self) -> Result<(), CoreError> {
-        if self.mlkem768_ek.len() != MLKEM768_EK_LEN {
-            return Err(CoreError::Malformed(
-                "ml-kem-768 encapsulation key has the wrong length".into(),
-            ));
-        }
-        if self.mldsa65_vk.len() != MLDSA65_VK_LEN {
-            return Err(CoreError::Malformed(
-                "ml-dsa-65 verifying key has the wrong length".into(),
-            ));
-        }
+        self.mlkem_bytes()?;
+        self.mldsa_bytes()?;
         Ok(())
+    }
+
+    fn mlkem_bytes(&self) -> Result<&KemKey<EncapsulationKey768>, CoreError> {
+        <&KemKey<EncapsulationKey768>>::try_from(self.mlkem768_ek.as_slice()).map_err(|_| {
+            CoreError::Malformed("ml-kem-768 encapsulation key has the wrong length".into())
+        })
+    }
+
+    fn mldsa_bytes(&self) -> Result<&DsaEncodedVerifyingKey<MlDsa65>, CoreError> {
+        <&DsaEncodedVerifyingKey<MlDsa65>>::try_from(self.mldsa65_vk.as_slice()).map_err(|_| {
+            CoreError::Malformed("ml-dsa-65 verifying key has the wrong length".into())
+        })
     }
 
     /// Decodes the ML-KEM key, including the FIPS 203 modulus check.
     fn mlkem_key(&self) -> Result<EncapsulationKey768, CoreError> {
-        let invalid = || CoreError::Malformed("invalid ml-kem-768 encapsulation key".into());
-        let bytes = <&KemKey<EncapsulationKey768>>::try_from(self.mlkem768_ek.as_slice())
-            .map_err(|_| invalid())?;
-        EncapsulationKey768::new(bytes).map_err(|_| invalid())
+        EncapsulationKey768::new(self.mlkem_bytes()?)
+            .map_err(|_| CoreError::Malformed("invalid ml-kem-768 encapsulation key".into()))
     }
 
     fn ed25519_key(&self) -> Result<EdVerifyingKey, CoreError> {
@@ -255,11 +258,7 @@ impl DevicePublic {
 
     fn mldsa_key(&self) -> Result<DsaVerifyingKey<MlDsa65>, CoreError> {
         // Every string of the right length decodes to a key: no further check.
-        <&DsaEncodedVerifyingKey<MlDsa65>>::try_from(self.mldsa65_vk.as_slice())
-            .map(DsaVerifyingKey::decode)
-            .map_err(|_| {
-                CoreError::Malformed("ml-dsa-65 verifying key has the wrong length".into())
-            })
+        self.mldsa_bytes().map(DsaVerifyingKey::decode)
     }
 }
 
@@ -392,10 +391,10 @@ impl DeviceIdentity {
         check_contributory(&x25519_shared)?;
 
         let (mlkem_dk, _) = self.mlkem_keys();
-        let mlkem_shared = mlkem_dk.decapsulate(mlkem_ct);
+        let mlkem_shared = Zeroizing::new(mlkem_dk.decapsulate(mlkem_ct));
 
         Ok(combine(
-            mlkem_shared,
+            &mlkem_shared,
             &x25519_shared,
             &ct.mlkem768_ct,
             &ct.x25519_eph,
@@ -409,8 +408,13 @@ impl DeviceIdentity {
         hkdf32(&*self.seed, info)
     }
 
+    /// The derived bytes go through a local `Zeroizing` buffer so that this
+    /// named temporary is wiped. `StaticSecret::from` takes its array by value,
+    /// so a copy made by that move cannot be controlled: best effort.
     fn x25519_secret(&self) -> StaticSecret {
-        StaticSecret::from(*self.derive(INFO_X25519).expose())
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes.copy_from_slice(self.derive(INFO_X25519).expose());
+        StaticSecret::from(*bytes)
     }
 
     fn ed25519_key(&self) -> EdSigningKey {
@@ -462,10 +466,11 @@ pub fn hybrid_encapsulate(
     check_contributory(&x25519_shared)?;
 
     let (mlkem_ct, mlkem_shared) = mlkem_key.encapsulate();
+    let mlkem_shared = Zeroizing::new(mlkem_shared);
     let mlkem768_ct = mlkem_ct.to_vec();
 
     let key = combine(
-        mlkem_shared,
+        &mlkem_shared,
         &x25519_shared,
         &mlkem768_ct,
         &x25519_eph,
@@ -493,9 +498,11 @@ fn check_contributory(shared: &SharedSecret) -> Result<(), CoreError> {
     }
 }
 
-/// The KEM combiner (see the module documentation). `mlkem_shared` is wiped.
+/// The KEM combiner (see the module documentation). The caller keeps
+/// `mlkem_shared` in a `Zeroizing` wrapper; the concatenated input key material
+/// built here is wiped on return.
 fn combine(
-    mut mlkem_shared: KemSharedKey,
+    mlkem_shared: &KemSharedKey,
     x25519_shared: &SharedSecret,
     mlkem_ct: &[u8],
     x25519_eph: &[u8; 32],
@@ -503,9 +510,8 @@ fn combine(
     context: &[u8],
 ) -> SecretKey32 {
     let mut ikm = Zeroizing::new([0u8; 64]);
-    ikm[..32].copy_from_slice(&mlkem_shared);
+    ikm[..32].copy_from_slice(mlkem_shared);
     ikm[32..].copy_from_slice(x25519_shared.as_bytes());
-    mlkem_shared.as_mut_slice().zeroize();
 
     // Public values and the caller's context: not secret.
     let info = [KEM_INFO_PREFIX, mlkem_ct, x25519_eph, to_x25519, context].concat();

@@ -697,6 +697,7 @@ dependencies = [
  "getrandom",
  "hkdf",
  "hmac",
+ "hybrid-array",
  "ml-dsa",
  "ml-kem",
  "proptest",
