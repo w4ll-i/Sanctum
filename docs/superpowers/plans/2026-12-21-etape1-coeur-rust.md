@@ -334,7 +334,7 @@ tests/vectors/core-vectors.json vecteurs générés par le natif, vérifiés par
 > **Révisé le 2026-12-21** après revue de sécurité : la première version (opérations signées par les appareils,
 > ordonnées par `hlc`) laissait un appareil volé antidater ses opérations. L'autorité est désormais une identité
 > racine dérivée du mot de passe maître. Spécification détaillée :
-> `.superpowers/sdd/2026-12-21-etape1-coeur-rust/task-9-redesign.md` (reprise ci-dessous en résumé).
+> `docs/superpowers/specs/2026-12-21-devlist-root-addendum.md` (reprise ci-dessous en résumé).
 
 **Interfaces:**
 - Consumes: `DeviceIdentity`, `DevicePublic`, `HybridSignature`, `Hlc`, `AccountBundle`, `hkdf32`
