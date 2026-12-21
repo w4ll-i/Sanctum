@@ -6,3 +6,7 @@ members = ["crates/core"]
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+# Optimize dependencies even in dev/test builds: Argon2id at 64 MiB is far too slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 3
