@@ -1646,10 +1646,19 @@ fn renamed_joiner_detected() {
 fn bad_names_are_refused_on_both_sides() {
     let w = world();
     let joiner = seeded(0x22);
-    let bidi = ('\u{202A}'..='\u{202E}')
+    // Characters that change the direction of the text (e.g. a right-to-left override), that are
+    // invisible or zero-width, or that end a line or a paragraph, at the end of a name, or in the
+    // middle of one.
+    let hidden = ['\u{061C}', '\u{200E}', '\u{200F}']
+        .into_iter()
+        .chain('\u{202A}'..='\u{202E}')
         .chain('\u{2066}'..='\u{2069}')
-        .chain(['\u{200E}', '\u{200F}'])
-        .map(|c| format!("phone{c}")); // e.g. "phone" and a right-to-left override
+        .chain(['\u{00AD}', '\u{180E}', '\u{200B}'])
+        .chain('\u{2060}'..='\u{2064}')
+        .chain(['\u{FEFF}'])
+        .chain('\u{FFF9}'..='\u{FFFB}')
+        .chain(['\u{2028}', '\u{2029}'])
+        .flat_map(|c| [format!("phone{c}"), format!("ph{c}one")]);
     let bad: Vec<String> = [
         "",
         "ph\none",
@@ -1662,7 +1671,7 @@ fn bad_names_are_refused_on_both_sides() {
     ]
     .into_iter()
     .map(str::to_owned)
-    .chain(bidi)
+    .chain(hidden)
     .collect();
     let (offer, _state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
     let (request, _) = join(&joiner, "phone", &offer, NOW + 1).unwrap();
@@ -1692,6 +1701,25 @@ fn bad_names_are_refused_on_both_sides() {
     // Ordinary names, with accents, emoji, spaces and punctuation, are fine.
     for name in ["Léa's phone", "Bureau 📱", "x", "PC (travail) - 2"] {
         assert!(join(&joiner, name, &offer, NOW + 1).is_ok(), "{name:?}");
+    }
+    // The joiner and the non-joiner (family emoji, Persian) and the tag characters (the flag of
+    // England) are not on the list: those names cannot be written without them.
+    for name in [
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    ] {
+        assert!(join(&joiner, name, &offer, NOW + 1).is_ok(), "{name:?}");
+        let (offer, state) = create_offer(&w.inviter, ADDR, w.bundle.account_id, NOW);
+        let hand_made = JoinRequest {
+            joiner_name: name.to_owned(),
+            mac: ref_mac(&offer.token, &request.joiner, name),
+            ..request.clone()
+        };
+        assert!(
+            state.on_join(&hand_made, NOW + 2).is_ok(),
+            "on_join {name:?}"
+        );
     }
 }
 

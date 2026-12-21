@@ -194,10 +194,24 @@
 //! # Device names
 //!
 //! The name the joiner gives is at most [`MAX_NAME_CHARS`] characters, not empty,
-//! and has no control character and no bidirectional-text control (the user
-//! compares it on two screens, and it ends up in the device list): otherwise
-//! [`CoreError::Malformed`], on both sides. It is covered by the MAC and the
-//! transcript, so it cannot be changed on the way.
+//! and has none of the characters that make a name look like something else
+//! than it is (the user compares it on two screens, and it ends up in the device
+//! list): otherwise [`CoreError::Malformed`], on both sides. Refused:
+//!
+//! - the control characters (`char::is_control`: U+0000 to U+001F, U+007F to
+//!   U+009F);
+//! - the bidirectional-text controls: U+061C, U+200E, U+200F, U+202A to U+202E
+//!   and U+2066 to U+2069;
+//! - the invisible and zero-width characters: U+00AD (soft hyphen), U+180E,
+//!   U+200B (zero-width space), U+2060 to U+2064 (word joiner and the invisible
+//!   operators), U+FEFF and U+FFF9 to U+FFFB (interlinear annotation);
+//! - the line and paragraph separators U+2028 and U+2029.
+//!
+//! The zero-width joiner and non-joiner (U+200C, U+200D), and the tag
+//! characters (U+E0020 to U+E007F), are accepted: emoji sequences (families,
+//! flags) and Persian, Indic and other scripts cannot be written without them.
+//! The name is covered by the MAC and the transcript, so it cannot be changed on
+//! the way.
 //!
 //! # No panics, no clock, no network
 //!
@@ -1039,15 +1053,40 @@ fn check_not_expired(expires_ms: u64, now_ms: u64) -> Result<(), CoreError> {
     }
 }
 
-/// Whether `c` changes the direction of the text around it: the embeddings,
-/// overrides and isolates (U+202A to U+202E, U+2066 to U+2069) and the
-/// left-to-right and right-to-left marks (U+200E, U+200F).
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// Whether a device name may not contain `c` (see the module documentation,
+/// *Device names*): a control character, a bidirectional-text control (U+061C,
+/// U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), an invisible or
+/// zero-width character (U+00AD, U+180E, U+200B, U+2060 to U+2064, U+FEFF,
+/// U+FFF9 to U+FFFB), or a line or paragraph separator (U+2028, U+2029).
+///
+/// U+200C and U+200D (non-joiner and joiner) and the tag characters (U+E0020
+/// to U+E007F) are not on the list: emoji sequences and several scripts need
+/// them.
+fn is_refused_in_name(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Bidirectional-text controls.
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                // Invisible and zero-width characters.
+                | '\u{00AD}'
+                | '\u{180E}'
+                | '\u{200B}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                // Line and paragraph separators.
+                | '\u{2028}'
+                | '\u{2029}'
+        )
 }
 
-/// A device name: 1 to [`MAX_NAME_CHARS`] characters, no control character, no
-/// bidirectional-text control.
+/// A device name: 1 to [`MAX_NAME_CHARS`] characters, none of them refused by
+/// [`is_refused_in_name`].
 fn check_name(name: &str) -> Result<(), CoreError> {
     let mut chars = 0usize;
     for c in name.chars() {
@@ -1055,8 +1094,10 @@ fn check_name(name: &str) -> Result<(), CoreError> {
         if chars > MAX_NAME_CHARS {
             return Err(malformed("device name is too long"));
         }
-        if c.is_control() || is_bidi_control(c) {
-            return Err(malformed("device name has a control character"));
+        if is_refused_in_name(c) {
+            return Err(malformed(
+                "device name has a control, invisible or direction-changing character",
+            ));
         }
     }
     if chars == 0 {
@@ -1121,14 +1162,48 @@ mod tests {
         for bad in ["", "a\nb", "a\tb", "\u{0}", "a\u{7f}", "a\u{85}", "a\u{9f}"] {
             assert!(check_name(bad).is_err(), "{bad:?}");
         }
-        for c in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
-            assert!(check_name(&format!("a{c}b")).is_err(), "{c:?}");
+        // Bidirectional-text controls, invisible and zero-width characters, line and paragraph
+        // separators: each one, at the start, in the middle and at the end.
+        let refused = ['\u{061C}', '\u{200E}', '\u{200F}']
+            .into_iter()
+            .chain('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{00AD}', '\u{180E}', '\u{200B}'])
+            .chain('\u{2060}'..='\u{2064}')
+            .chain(['\u{FEFF}'])
+            .chain('\u{FFF9}'..='\u{FFFB}')
+            .chain(['\u{2028}', '\u{2029}']);
+        for c in refused {
+            for name in [format!("{c}ab"), format!("a{c}b"), format!("ab{c}")] {
+                assert!(check_name(&name).is_err(), "{c:?} in {name:?}");
+            }
         }
-        for c in ['\u{200E}', '\u{200F}'] {
-            assert!(check_name(&format!("a{c}b")).is_err(), "{c:?}");
+    }
+
+    #[test]
+    fn the_name_check_keeps_what_scripts_and_emoji_need() {
+        // The joiner and the non-joiner (family and keycap emoji, Persian, Indic scripts).
+        for name in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} PC", // family
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}", // Persian
+            "\u{0915}\u{094D}\u{200D}\u{0937}",               // Devanagari
+            "a\u{200C}b",
+            "a\u{200D}b",
+        ] {
+            assert!(check_name(name).is_ok(), "{name:?}");
         }
-        // The neighbours of the ranges are fine.
-        for c in ['\u{200D}', '\u{2029}', '\u{202F}', '\u{2065}', '\u{206A}'] {
+        // The tag characters, as in the flag of England (a black flag, tags, a cancel tag).
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert!(check_name(england).is_ok());
+        for c in '\u{E0020}'..='\u{E007F}' {
+            assert!(check_name(&format!("a{c}b")).is_ok(), "{c:?}");
+        }
+        // The neighbours of the refused characters and ranges.
+        for c in [
+            '\u{00AC}', '\u{00AE}', '\u{061B}', '\u{061D}', '\u{180D}', '\u{180F}', '\u{200A}',
+            '\u{2027}', '\u{202F}', '\u{205F}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FF00}',
+            '\u{FFF8}', '\u{FFFC}',
+        ] {
             assert!(check_name(&format!("a{c}b")).is_ok(), "{c:?}");
         }
     }
