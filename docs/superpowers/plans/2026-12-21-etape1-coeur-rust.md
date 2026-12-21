@@ -119,8 +119,8 @@ tests/vectors/core-vectors.json vecteurs générés par le natif, vérifiés par
   - `#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)] pub struct KdfParams { pub m_kib: u32, pub t: u32, pub p: u32 }`
     avec `KdfParams::MIN = {65536, 3, 1}` et `KdfParams::DESKTOP = {262144, 3, 4}`
   - `pub fn derive_master_key(password: &str, salt: &[u8; 32], params: &KdfParams) -> Result<SecretKey32, CoreError>`
-  - `pub struct SubKeys { pub wrap_key: SecretKey32, pub auth_key: SecretKey32 }`
-  - `pub fn derive_subkeys(master: &SecretKey32) -> SubKeys`
+  - `pub(crate) struct SubKeys { pub wrap_key: SecretKey32, pub auth_key: SecretKey32 }` (interne : la `auth_key` ne s'obtient que via l'API `account`, après un déverrouillage réussi)
+  - `pub(crate) fn derive_subkeys(master: &SecretKey32) -> SubKeys`
   - `pub fn hkdf32(ikm: &[u8], info: &[u8]) -> SecretKey32` (helper réutilisé partout)
 
 - [ ] **Step 1: Tests qui échouent :**
