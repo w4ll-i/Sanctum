@@ -16,7 +16,9 @@
 //!    device, and it is shared by a great many different passwords. The caller
 //!    should send the `Add-Padding: true` header, so that the size of the
 //!    response does not hint at which prefix was asked;
-//! 3. [`hibp_count`] looks for the suffix in the response, on the device.
+//! 3. [`hibp_count`] looks for the suffix in the response, on the device. It
+//!    fails on a body that is not a range response, so that an error page is
+//!    never read as "not breached".
 //!
 //! SHA-1 is used here only because it is the lookup key of the HIBP protocol.
 //! It protects nothing and must not be used for anything else. The suffix is
@@ -41,6 +43,8 @@ const AMBIGUOUS: &[u8] = b"0Oo1lI|";
 const PASSWORD_LENGTHS: std::ops::RangeInclusive<usize> = 8..=128;
 const PASSPHRASE_WORDS: std::ops::RangeInclusive<usize> = 3..=20;
 const MAX_SEPARATOR_CHARS: usize = 8;
+/// Hexadecimal characters of a SHA-1 hash after the 5-character prefix.
+const HIBP_SUFFIX_LEN: usize = 35;
 
 /// What [`generate_password`] should produce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,12 +246,15 @@ fn has_triple_repeat(p: &str) -> bool {
 
 /// SHA-1 of the password in uppercase hexadecimal, split into the 5-character
 /// prefix to send and the 35-character suffix to keep (see the module docs).
-pub fn hibp_prefix_suffix(password: &str) -> (String, String) {
+///
+/// The suffix is secret and is wiped when dropped. The whole hash is never
+/// assembled in a string.
+pub fn hibp_prefix_suffix(password: &str) -> (String, Zeroizing<String>) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
     let digest = Zeroizing::new(Sha1::digest(password.as_bytes()));
     let mut prefix = String::with_capacity(5);
-    let mut suffix = String::with_capacity(35);
+    let mut suffix = Zeroizing::new(String::with_capacity(HIBP_SUFFIX_LEN));
     let nibbles = digest.iter().flat_map(|byte| [byte >> 4, byte & 0x0f]);
     for (i, nibble) in nibbles.enumerate() {
         let part = if i < 5 { &mut prefix } else { &mut suffix };
@@ -259,25 +266,43 @@ pub fn hibp_prefix_suffix(password: &str) -> (String, String) {
 /// How many times the password of `suffix` appears in breaches, according to
 /// the body of a HIBP range response (`SUFFIX:COUNT` lines).
 ///
-/// Returns 0 if the suffix is absent. Padding rows have a count of 0, and
-/// malformed lines are ignored. A body that is not a range response therefore
-/// also gives 0: the caller must check that the request succeeded before
-/// calling this.
-pub fn hibp_count(response_body: &str, suffix: &str) -> u64 {
-    response_body
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(hash, _)| hash.eq_ignore_ascii_case(suffix))
-        .find_map(|(_, count)| parse_count(count))
-        .unwrap_or(0)
+/// Returns `Ok(0)` if the response does not list the suffix, or lists it as a
+/// padding row (count 0). Malformed lines are ignored as long as the body holds
+/// at least one valid row: 35 hexadecimal characters, `:`, and a `u64`. The
+/// case of the hexadecimal digits does not matter.
+///
+/// A response cut short after a valid row cannot be detected here: the caller
+/// must still check that the request succeeded.
+///
+/// # Errors
+///
+/// [`CoreError::Malformed`] if `suffix` is not 35 hexadecimal characters, or if
+/// the body has no valid row (empty, HTML page, captive portal, ...).
+pub fn hibp_count(response_body: &str, suffix: &str) -> Result<u64, CoreError> {
+    if !is_hibp_suffix(suffix) {
+        return Err(CoreError::Malformed("invalid HIBP hash suffix".into()));
+    }
+    let mut rows = response_body.lines().filter_map(parse_row).peekable();
+    if rows.peek().is_none() {
+        return Err(CoreError::Malformed("not a HIBP range response".into()));
+    }
+    Ok(rows
+        .find(|(hash, _)| hash.eq_ignore_ascii_case(suffix))
+        .map_or(0, |(_, count)| count))
 }
 
-/// Decimal digits only (`str::parse` alone would accept a leading `+`).
-fn parse_count(count: &str) -> Option<u64> {
-    if !count.bytes().all(|b| b.is_ascii_digit()) {
+fn is_hibp_suffix(text: &str) -> bool {
+    text.len() == HIBP_SUFFIX_LEN && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A valid `SUFFIX:COUNT` row, or `None`.
+fn parse_row(line: &str) -> Option<(&str, u64)> {
+    let (hash, count) = line.split_once(':')?;
+    // `str::parse` alone would accept a leading `+`.
+    if !is_hibp_suffix(hash) || !count.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    count.parse().ok()
+    Some((hash, count.parse().ok()?))
 }
 
 #[cfg(test)]

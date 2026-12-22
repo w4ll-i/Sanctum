@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sanctum_core::generator::{
     generate_passphrase, generate_password, hibp_count, hibp_prefix_suffix, score_password,
     PassphraseOptions, PasswordOptions,
 };
 use sanctum_core::CoreError;
+use zeroize::Zeroizing;
 
 const WORDLIST: &str = include_str!("../src/wordlist/eff_large.txt");
 const SYMBOLS: &str = "!@#$%^&*()_+-=[]{}|;:,.<>?";
@@ -60,6 +61,66 @@ fn every_character_of_the_alphabet_is_reachable() {
         seen.extend(generate_password(&password_options(128)).unwrap().chars());
     }
     assert_eq!(seen.len(), 26 + 26 + 10 + SYMBOLS.len());
+}
+
+/// A uniform draw conditioned on "every class is present", as opposed to
+/// forcing one character of each class into the password afterwards.
+#[test]
+fn length_eight_draws_are_uniform_over_valid_passwords() {
+    const DRAWS: usize = 100_000;
+    const LENGTH: usize = 8;
+    // lower, upper, digits, symbols
+    const SIZES: [usize; 4] = [26, 26, 10, 26];
+
+    let options = password_options(LENGTH);
+    let mut seen = [[false; 4]; LENGTH];
+    let mut totals = [0usize; 4];
+    for _ in 0..DRAWS {
+        let p = generate_password(&options).unwrap();
+        for (position, c) in p.chars().enumerate() {
+            let class = match c {
+                'a'..='z' => 0,
+                'A'..='Z' => 1,
+                '0'..='9' => 2,
+                _ => 3,
+            };
+            seen[position][class] = true;
+            totals[class] += 1;
+        }
+    }
+    assert_eq!(seen, [[true; 4]; LENGTH]);
+
+    // Exact mean number of characters of each class, by inclusion-exclusion
+    // over the sets of missing classes. A forced character per class would give
+    // 1.4545 digits instead of 1.4045, about 25 standard errors away.
+    let alphabet: usize = SIZES.iter().sum();
+    let subsets = |excluded: Option<usize>, power: usize| -> f64 {
+        (0..16u32)
+            .filter(|mask| excluded.is_none_or(|class| mask & (1 << class) == 0))
+            .map(|mask| {
+                let removed: usize = (0..4)
+                    .filter(|class| mask & (1 << class) != 0)
+                    .map(|class| SIZES[class])
+                    .sum();
+                let share = (alphabet - removed) as f64 / alphabet as f64;
+                (-1f64).powi(mask.count_ones() as i32) * share.powi(power as i32)
+            })
+            .sum()
+    };
+    let valid = subsets(None, LENGTH);
+    for (class, &size) in SIZES.iter().enumerate() {
+        let expected =
+            (LENGTH * size) as f64 / alphabet as f64 * subsets(Some(class), LENGTH - 1) / valid;
+        let mean = totals[class] as f64 / DRAWS as f64;
+        // The standard deviation of one count is at most 1.001: 0.019 is at
+        // least 6 standard errors (false failure below 1 in 10^8). For digits
+        // it is 0.632, and 0.012 is 6 standard errors.
+        let tolerance = if class == 2 { 0.012 } else { 0.019 };
+        assert!(
+            (mean - expected).abs() < tolerance,
+            "class {class}: mean {mean}, expected {expected}"
+        );
+    }
 }
 
 #[test]
@@ -139,6 +200,27 @@ fn passphrase_word_count_and_separator() {
         .is_empty());
 }
 
+/// 1800 uniform draws among 7776 words give about 1608 distinct words
+/// (standard deviation about 13) and 180 in each tenth of the list (13).
+#[test]
+fn passphrase_words_come_from_the_whole_list() {
+    let index: HashMap<&str, usize> = WORDLIST.lines().zip(0..).collect();
+    let tenth = index.len() / 10;
+    let mut distinct = HashSet::new();
+    let (mut first, mut last) = (0, 0);
+    for _ in 0..300 {
+        let p = generate_passphrase(&passphrase_options(6, "_")).unwrap();
+        for word in p.split('_') {
+            let i = index[word];
+            distinct.insert(i);
+            first += usize::from(i < tenth);
+            last += usize::from(i >= index.len() - tenth);
+        }
+    }
+    assert!(distinct.len() > 1500, "{} distinct words", distinct.len());
+    assert!(first > 100 && last > 100, "first {first}, last {last}");
+}
+
 #[test]
 fn passphrase_capitalize_and_number() {
     let list: HashSet<&str> = WORDLIST.lines().collect();
@@ -184,40 +266,95 @@ fn out_of_range_passphrase_options_are_errors() {
 #[test]
 fn hibp_prefix_of_password_is_5baa6() {
     let (prefix, suffix) = hibp_prefix_suffix("password");
+    let suffix: Zeroizing<String> = suffix;
     assert_eq!(prefix, "5BAA6");
-    assert_eq!(suffix, "1E4C9B93F3F0682250B6CF8331B7EE68FD8");
+    assert_eq!(*suffix, SUFFIX);
 }
+
+/// Suffix of `SHA-1("password")`.
+const SUFFIX: &str = "1E4C9B93F3F0682250B6CF8331B7EE68FD8";
+/// Some other suffix.
+const OTHER: &str = "0018A45C4D1DEF81644B54AB7F969B88D65";
 
 #[test]
 fn hibp_count_parses_and_ignores_padding_zero_rows() {
-    let suffix = "1E4C9B93F3F0682250B6CF8331B7EE68FD8";
-    let other = "0018A45C4D1DEF81644B54AB7F969B88D65";
-    let body = format!("{other}:3\r\n{suffix}:52256179\r\n");
-    assert_eq!(hibp_count(&body, suffix), 52_256_179);
-    assert_eq!(hibp_count(&body, &suffix.to_ascii_lowercase()), 52_256_179);
-    assert_eq!(hibp_count(&body.to_ascii_lowercase(), suffix), 52_256_179);
-    assert_eq!(hibp_count(&format!("{other}:3\n{suffix}:7"), suffix), 7);
+    let body = format!("{OTHER}:3\r\n{SUFFIX}:52256179\r\n");
+    assert_eq!(hibp_count(&body, SUFFIX), Ok(52_256_179));
+    assert_eq!(
+        hibp_count(&body, &SUFFIX.to_ascii_lowercase()),
+        Ok(52_256_179)
+    );
+    assert_eq!(
+        hibp_count(&body.to_ascii_lowercase(), SUFFIX),
+        Ok(52_256_179)
+    );
+    assert_eq!(hibp_count(&format!("{OTHER}:3\n{SUFFIX}:7"), SUFFIX), Ok(7));
     // Padding row.
-    assert_eq!(hibp_count(&format!("{suffix}:0\r\n"), suffix), 0);
-    // Absent.
-    assert_eq!(hibp_count(&format!("{other}:3"), suffix), 0);
-    assert_eq!(hibp_count("", suffix), 0);
+    assert_eq!(hibp_count(&format!("{SUFFIX}:0\r\n"), SUFFIX), Ok(0));
+    // A valid response without the suffix.
+    assert_eq!(hibp_count(&format!("{OTHER}:3"), SUFFIX), Ok(0));
+    assert_eq!(
+        hibp_count(&format!("{SUFFIX}:18446744073709551615"), SUFFIX),
+        Ok(u64::MAX)
+    );
+}
+
+fn malformed_rows() -> Vec<String> {
+    let mut rows: Vec<String> = ["", "-1", "+1", "1.5", "abc", " 1", "1 ", "1:2"]
+        .iter()
+        .chain(&["18446744073709551616"])
+        .map(|count| format!("{SUFFIX}:{count}"))
+        .collect();
+    rows.extend([
+        SUFFIX.to_owned(),
+        format!("{}:1", &SUFFIX[1..]),
+        format!("A{SUFFIX}:1"),
+        format!("G{}:1", &SUFFIX[1..]),
+        format!(" {SUFFIX}:1"),
+        "garbage".to_owned(),
+        ":".to_owned(),
+        String::new(),
+    ]);
+    rows
 }
 
 #[test]
-fn hibp_count_ignores_malformed_lines() {
-    let suffix = "1E4C9B93F3F0682250B6CF8331B7EE68FD8";
-    for count in ["", "-1", "+1", "1.5", "abc", "18446744073709551616", "1:2"] {
-        assert_eq!(hibp_count(&format!("{suffix}:{count}"), suffix), 0);
-        // A later well-formed row is still read.
-        let body = format!("garbage\n:\n\n{suffix}:{count}\n{suffix}:9\n");
-        assert_eq!(hibp_count(&body, suffix), 9);
+fn hibp_count_ignores_malformed_lines_of_a_valid_response() {
+    for row in malformed_rows() {
+        let body = format!("{row}\n{SUFFIX}:9\n");
+        assert_eq!(hibp_count(&body, SUFFIX), Ok(9), "{row:?}");
+        let body = format!("{row}\n{OTHER}:9\n");
+        assert_eq!(hibp_count(&body, SUFFIX), Ok(0), "{row:?}");
     }
-    assert_eq!(hibp_count(&format!("{suffix}\n"), suffix), 0);
-    assert_eq!(
-        hibp_count(&format!("{suffix}:18446744073709551615"), suffix),
-        u64::MAX
-    );
+}
+
+#[test]
+fn hibp_count_rejects_a_body_without_any_valid_row() {
+    for row in malformed_rows() {
+        assert!(is_malformed(hibp_count(&row, SUFFIX)), "{row:?}");
+    }
+    for body in [
+        "\r\n\r\n",
+        "<!DOCTYPE html>\n<html><body>Sign in to the network</body></html>",
+        "HTTP error: 503",
+        "{\"statusCode\": 429}",
+    ] {
+        assert!(is_malformed(hibp_count(body, SUFFIX)), "{body:?}");
+    }
+}
+
+#[test]
+fn hibp_count_rejects_an_invalid_suffix() {
+    let body = format!("{OTHER}:3\n");
+    for suffix in [
+        "",
+        "5BAA6",
+        &SUFFIX[1..],
+        &format!("{SUFFIX}0"),
+        &format!("G{}", &SUFFIX[1..]),
+    ] {
+        assert!(is_malformed(hibp_count(&body, suffix)), "{suffix:?}");
+    }
 }
 
 /// Produced by running v1's `scorePassword` (`frontend/src/crypto/vault.js`)
