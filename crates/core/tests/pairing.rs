@@ -1646,7 +1646,7 @@ impl World {
     fn change_password(&mut self, old: &str, new: &str) {
         let old_root = devlist_root(old, &self.bundle).unwrap();
         (self.bundle, self.acc) =
-            change_password(&self.acc, &self.bundle, new, KdfParams::MIN).unwrap();
+            change_password(&self.acc, &self.bundle, old, new, KdfParams::MIN).unwrap();
         self.follow(new, old_root);
     }
 
@@ -1723,7 +1723,8 @@ fn pairing_works_after_password_and_key_changes_together() {
 fn a_password_change_without_a_root_rotation_does_not_pair() {
     // The list's current root is then not the one the password derives.
     let mut w = world();
-    (w.bundle, w.acc) = change_password(&w.acc, &w.bundle, "two", KdfParams::MIN).unwrap();
+    (w.bundle, w.acc) =
+        change_password(&w.acc, &w.bundle, PASSWORD, "two", KdfParams::MIN).unwrap();
     let h = handshake(&w, &seeded(0x22), "phone");
     let welcome = confirm(&mut w, h.inviter_wait, NOW + 10_000).unwrap();
     assert_eq!(

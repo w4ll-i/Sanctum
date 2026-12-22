@@ -2,7 +2,7 @@ use regex::Regex;
 use sanctum_core::account::{
     add_recovery_key, change_password, change_password_and_rotate_key, compare_bundles,
     create_account, devlist_root, recover, rotate_account_key, unlock, AccountBundle, BundleAge,
-    UnlockedAccount, MAX_GENERATION,
+    UnlockedAccount, MAX_GENERATION, MAX_GENERATION_JUMP,
 };
 use sanctum_core::aead::seal;
 use sanctum_core::identity::DeviceIdentity;
@@ -185,7 +185,8 @@ fn bundle_bound_to_account_id() {
 #[test]
 fn change_password_keeps_account_key_and_old_password_fails() {
     let (bundle, acc) = new_account();
-    let (new_bundle, new_acc) = change_password(&acc, &bundle, "new password", KDF).unwrap();
+    let (new_bundle, new_acc) =
+        change_password(&acc, &bundle, PASSWORD, "new password", KDF).unwrap();
 
     assert_eq!(new_bundle.account_id, bundle.account_id);
     assert_eq!(new_bundle.version, 2);
@@ -210,7 +211,8 @@ fn change_password_keeps_account_key_and_old_password_fails() {
 fn change_password_can_raise_kdf_params() {
     let (bundle, acc) = new_account();
     let stronger = KdfParams { t: 4, ..KDF };
-    let (new_bundle, _) = change_password(&acc, &bundle, "new password", stronger).unwrap();
+    let (new_bundle, _) =
+        change_password(&acc, &bundle, PASSWORD, "new password", stronger).unwrap();
     assert_eq!(new_bundle.kdf, stronger);
     unlock("new password", &new_bundle).unwrap();
 }
@@ -220,7 +222,7 @@ fn change_password_rejects_weak_params() {
     let (bundle, acc) = new_account();
     let weak = KdfParams { m_kib: 1024, ..KDF };
     assert_eq!(
-        change_password(&acc, &bundle, "new password", weak).unwrap_err(),
+        change_password(&acc, &bundle, PASSWORD, "new password", weak).unwrap_err(),
         CoreError::WeakKdfParams
     );
 }
@@ -230,7 +232,7 @@ fn change_password_rejects_account_of_another_bundle() {
     let (bundle, _) = new_account();
     let (_, other_acc) = new_account();
     assert!(matches!(
-        change_password(&other_acc, &bundle, "new password", KDF).unwrap_err(),
+        change_password(&other_acc, &bundle, PASSWORD, "new password", KDF).unwrap_err(),
         CoreError::Malformed(_)
     ));
 }
@@ -239,13 +241,13 @@ fn change_password_rejects_account_of_another_bundle() {
 fn change_password_keeps_recovery_key_valid() {
     let (mut bundle, acc) = new_account();
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
-    let (new_bundle, _) = change_password(&acc, &bundle, "new password", KDF).unwrap();
+    let (new_bundle, _) = change_password(&acc, &bundle, PASSWORD, "new password", KDF).unwrap();
     assert_eq!(
         new_bundle.recovery_wrapped_account_key,
         bundle.recovery_wrapped_account_key
     );
 
-    let (_, recovered) = recover(&code, &new_bundle, "another password", KDF).unwrap();
+    let (_, recovered) = recover(&code, &new_bundle, None, "another password", KDF).unwrap();
     assert_eq!(recovered.account_key(), acc.account_key());
 }
 
@@ -273,15 +275,15 @@ fn recovery_accepts_lowercase_and_missing_dashes() {
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
 
     let lowercase = code.to_lowercase();
-    let (_, a) = recover(&lowercase, &bundle, "pw one", KDF).unwrap();
+    let (_, a) = recover(&lowercase, &bundle, None, "pw one", KDF).unwrap();
     assert_eq!(a.account_key(), acc.account_key());
 
     let no_dashes = code.replace('-', "");
-    let (_, b) = recover(&no_dashes, &bundle, "pw two", KDF).unwrap();
+    let (_, b) = recover(&no_dashes, &bundle, None, "pw two", KDF).unwrap();
     assert_eq!(b.account_key(), acc.account_key());
 
     let spaced = format!("  {} ", code.replace('-', " ").to_lowercase());
-    let (_, c) = recover(&spaced, &bundle, "pw three", KDF).unwrap();
+    let (_, c) = recover(&spaced, &bundle, None, "pw three", KDF).unwrap();
     assert_eq!(c.account_key(), acc.account_key());
 }
 
@@ -297,11 +299,11 @@ fn recovery_applies_crockford_ambiguity_rules() {
     };
     // O reads as 0; I and L read as 1.
     let with_o_and_i = code.replace('0', "O").replace('1', "I");
-    let (_, a) = recover(&with_o_and_i, &bundle, "pw one", KDF).unwrap();
+    let (_, a) = recover(&with_o_and_i, &bundle, None, "pw one", KDF).unwrap();
     assert_eq!(a.account_key(), acc.account_key());
 
     let with_o_and_l = code.replace('0', "o").replace('1', "l");
-    let (_, b) = recover(&with_o_and_l, &bundle, "pw two", KDF).unwrap();
+    let (_, b) = recover(&with_o_and_l, &bundle, None, "pw two", KDF).unwrap();
     assert_eq!(b.account_key(), acc.account_key());
 }
 
@@ -310,7 +312,7 @@ fn recover_sets_new_password() {
     let (mut bundle, acc) = new_account();
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
 
-    let (new_bundle, new_acc) = recover(&code, &bundle, "brand new password", KDF).unwrap();
+    let (new_bundle, new_acc) = recover(&code, &bundle, None, "brand new password", KDF).unwrap();
     assert_eq!(new_bundle.account_id, bundle.account_id);
     assert_ne!(new_bundle.salt, bundle.salt, "a fresh salt is drawn");
     assert_eq!(new_acc.account_key(), acc.account_key());
@@ -324,7 +326,7 @@ fn recover_sets_new_password() {
     );
 
     // The recovery code stays valid after a recovery: the account key is unchanged.
-    recover(&code, &new_bundle, "yet another", KDF).unwrap();
+    recover(&code, &new_bundle, None, "yet another", KDF).unwrap();
 }
 
 #[test]
@@ -335,7 +337,7 @@ fn recover_with_wrong_code_is_wrong_password() {
     let mut other = bundle.clone();
     let other_code = add_recovery_key(&acc, &mut other, PASSWORD).unwrap();
     assert_eq!(
-        recover(&other_code, &bundle, "pw", KDF).unwrap_err(),
+        recover(&other_code, &bundle, None, "pw", KDF).unwrap_err(),
         CoreError::WrongPassword
     );
 }
@@ -359,7 +361,7 @@ fn recover_rejects_unparseable_codes_as_wrong_password() {
     ];
     for candidate in &candidates {
         assert_eq!(
-            recover(candidate, &bundle, "pw", KDF).unwrap_err(),
+            recover(candidate, &bundle, None, "pw", KDF).unwrap_err(),
             CoreError::WrongPassword,
             "candidate {candidate:?}"
         );
@@ -370,7 +372,7 @@ fn recover_rejects_unparseable_codes_as_wrong_password() {
 fn recover_without_recovery_key_is_malformed() {
     let (bundle, _) = new_account();
     assert!(matches!(
-        recover("0000-0000", &bundle, "pw", KDF).unwrap_err(),
+        recover("0000-0000", &bundle, None, "pw", KDF).unwrap_err(),
         CoreError::Malformed(_)
     ));
 }
@@ -381,7 +383,7 @@ fn recover_rejects_weak_params() {
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
     let weak = KdfParams { t: 1, ..KDF };
     assert_eq!(
-        recover(&code, &bundle, "pw", weak).unwrap_err(),
+        recover(&code, &bundle, None, "pw", weak).unwrap_err(),
         CoreError::WeakKdfParams
     );
 }
@@ -392,7 +394,7 @@ fn recovery_wrap_is_bound_to_account_id() {
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
     bundle.account_id = Uuid::from_bytes([2; 16]);
     assert_eq!(
-        recover(&code, &bundle, "pw", KDF).unwrap_err(),
+        recover(&code, &bundle, None, "pw", KDF).unwrap_err(),
         CoreError::WrongPassword
     );
 }
@@ -441,7 +443,7 @@ fn rotate_clears_recovery_key() {
     // The old code can no longer recover anything: the old wrap is gone, and
     // it would only ever have unwrapped the old key.
     assert!(matches!(
-        recover(&old_code, &new_bundle, "pw", KDF).unwrap_err(),
+        recover(&old_code, &new_bundle, None, "pw", KDF).unwrap_err(),
         CoreError::Malformed(_)
     ));
 
@@ -449,10 +451,10 @@ fn rotate_clears_recovery_key() {
     let new_code = add_recovery_key(&new_acc, &mut new_bundle, PASSWORD).unwrap();
     assert_ne!(new_code, old_code);
     assert_eq!(
-        recover(&old_code, &new_bundle, "pw", KDF).unwrap_err(),
+        recover(&old_code, &new_bundle, None, "pw", KDF).unwrap_err(),
         CoreError::WrongPassword
     );
-    let (_, recovered) = recover(&new_code, &new_bundle, "pw", KDF).unwrap();
+    let (_, recovered) = recover(&new_code, &new_bundle, None, "pw", KDF).unwrap();
     assert_eq!(recovered.account_key(), new_acc.account_key());
 }
 
@@ -520,7 +522,7 @@ fn bundle_json_roundtrip() {
         .recovery_wrapped_account_key
         .as_ref()
         .is_some_and(|wrap| !wrap.is_empty()));
-    recover(&code, &back, "pw", KDF).unwrap();
+    recover(&code, &back, None, "pw", KDF).unwrap();
 }
 
 #[test]
@@ -605,7 +607,10 @@ fn a_stale_account_key_is_never_sealed_again() {
     let (bundle, current, stale) = after_a_rotation_elsewhere();
     assert_ne!(stale.account_key(), current.account_key());
 
-    assert_malformed(change_password(&stale, &bundle, "new", KDF), "password");
+    assert_malformed(
+        change_password(&stale, &bundle, PASSWORD, "new", KDF),
+        "password",
+    );
     assert_malformed(rotate_account_key(&stale, &bundle, PASSWORD), "rotation");
     assert_malformed(
         change_password_and_rotate_key(&stale, &bundle, PASSWORD, "new", KDF),
@@ -619,7 +624,7 @@ fn a_stale_account_key_is_never_sealed_again() {
     assert_eq!(target, bundle, "a refused operation changes nothing");
 
     // The account of the bundle can do all of it.
-    change_password(&current, &bundle, "new", KDF).unwrap();
+    change_password(&current, &bundle, PASSWORD, "new", KDF).unwrap();
     add_recovery_key(&current, &mut target, PASSWORD).unwrap();
 }
 
@@ -645,7 +650,7 @@ fn the_account_key_id_follows_the_key_and_only_the_key() {
     let id = bundle.account_key_id;
     add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
     assert_eq!(bundle.account_key_id, id);
-    let (changed, acc) = change_password(&acc, &bundle, "new", KDF).unwrap();
+    let (changed, acc) = change_password(&acc, &bundle, PASSWORD, "new", KDF).unwrap();
     assert_eq!(changed.account_key_id, id);
     let (rotated, acc, _) = rotate_account_key(&acc, &changed, "new").unwrap();
     assert_ne!(rotated.account_key_id, id);
@@ -666,7 +671,7 @@ fn a_changed_account_key_id_is_not_authentic() {
         CoreError::WrongPassword
     );
     assert_eq!(
-        recover(&code, &bundle, "new", KDF).unwrap_err(),
+        recover(&code, &bundle, None, "new", KDF).unwrap_err(),
         CoreError::WrongPassword
     );
 }
@@ -685,7 +690,7 @@ fn an_authentic_wrap_of_a_key_with_another_id_is_malformed() {
     let wrap_key = hkdf32(&code_bytes, b"sanctum/v2/recovery");
     let aad = recovery_aad(bundle.account_id, bundle.account_key_id);
     bundle.recovery_wrapped_account_key = Some(seal(&wrap_key, &key, &aad));
-    assert_malformed(recover(&code, &bundle, "new", KDF), "recover");
+    assert_malformed(recover(&code, &bundle, None, "new", KDF), "recover");
 }
 
 #[test]
@@ -695,7 +700,7 @@ fn recovery_wrap_uses_documented_aad() {
     let wrap_key = hkdf32(&[0u8; 32], b"sanctum/v2/recovery");
     let aad = recovery_aad(bundle.account_id, bundle.account_key_id);
     bundle.recovery_wrapped_account_key = Some(seal(&wrap_key, &key, &aad));
-    let (recovered, acc) = recover(&"0".repeat(52), &bundle, "new", KDF).unwrap();
+    let (recovered, acc) = recover(&"0".repeat(52), &bundle, None, "new", KDF).unwrap();
     assert_eq!(acc.account_key().expose(), &key);
     assert_eq!(recovered.generation, 6);
 }
@@ -710,10 +715,10 @@ fn every_operation_raises_the_generation_by_one() {
     assert_eq!(bundle.generation, 1);
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
     assert_eq!(bundle.generation, 2);
-    let (bundle, _) = recover(&code, &bundle, "two", KDF).unwrap();
+    let (bundle, _) = recover(&code, &bundle, None, "two", KDF).unwrap();
     assert_eq!(bundle.generation, 3);
     let acc = unlock("two", &bundle).unwrap();
-    let (bundle, acc) = change_password(&acc, &bundle, "three", KDF).unwrap();
+    let (bundle, acc) = change_password(&acc, &bundle, "two", "three", KDF).unwrap();
     assert_eq!(bundle.generation, 4);
     let (bundle, acc, _) = rotate_account_key(&acc, &bundle, "three").unwrap();
     assert_eq!(bundle.generation, 5);
@@ -742,7 +747,7 @@ fn recovery_reads_an_unauthenticated_generation() {
     let (mut bundle, acc) = new_account();
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
     bundle.generation = 40;
-    let (recovered, _) = recover(&code, &bundle, "new", KDF).unwrap();
+    let (recovered, _) = recover(&code, &bundle, None, "new", KDF).unwrap();
     assert_eq!(recovered.generation, 41);
     unlock("new", &recovered).unwrap();
 }
@@ -757,9 +762,12 @@ fn a_generation_out_of_range_is_malformed_everywhere() {
         bad.generation = generation;
         assert_malformed(unlock(PASSWORD, &bad), "unlock");
         assert_malformed(devlist_root(PASSWORD, &bad), "root");
-        assert_malformed(change_password(&acc, &bad, "new", KDF), "password");
+        assert_malformed(
+            change_password(&acc, &bad, PASSWORD, "new", KDF),
+            "password",
+        );
         assert_malformed(rotate_account_key(&acc, &bad, PASSWORD), "rotation");
-        assert_malformed(recover(&code, &bad, "new", KDF), "recover");
+        assert_malformed(recover(&code, &bad, None, "new", KDF), "recover");
         assert_malformed(add_recovery_key(&acc, &mut bad.clone(), PASSWORD), "code");
         assert_malformed(compare_bundles(&bundle, &bad), "compare");
         assert_malformed(compare_bundles(&bad, &bundle), "compare");
@@ -771,7 +779,10 @@ fn the_last_generation_unlocks_but_cannot_be_followed() {
     let key = [0x42u8; 32];
     let bundle = handmade_bundle(&key, key_id(&key), MAX_GENERATION);
     let acc = unlock(PASSWORD, &bundle).unwrap();
-    assert_malformed(change_password(&acc, &bundle, "new", KDF), "password");
+    assert_malformed(
+        change_password(&acc, &bundle, PASSWORD, "new", KDF),
+        "password",
+    );
     assert_malformed(rotate_account_key(&acc, &bundle, PASSWORD), "rotation");
     assert_malformed(
         change_password_and_rotate_key(&acc, &bundle, PASSWORD, "new", KDF),
@@ -783,7 +794,7 @@ fn the_last_generation_unlocks_but_cannot_be_followed() {
 
     // The one before it can.
     let bundle = handmade_bundle(&key, key_id(&key), MAX_GENERATION - 1);
-    let (last, _) = change_password(&acc, &bundle, "new", KDF).unwrap();
+    let (last, _) = change_password(&acc, &bundle, PASSWORD, "new", KDF).unwrap();
     assert_eq!(last.generation, MAX_GENERATION);
     unlock("new", &last).unwrap();
 }
@@ -807,15 +818,158 @@ fn add_recovery_key_needs_the_password() {
 }
 
 #[test]
+fn no_operation_builds_on_a_tampered_bundle() {
+    // Every field that the password wrap authenticates, changed by whoever stores the bundle.
+    let (mut bundle, acc) = new_account();
+    add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
+    let mut generation = bundle.clone();
+    generation.generation += 1;
+    let mut ceiling = bundle.clone();
+    ceiling.generation = MAX_GENERATION;
+    let mut salt = bundle.clone();
+    salt.salt[0] ^= 1;
+    let mut kdf = bundle.clone();
+    kdf.kdf.t += 1;
+    let mut wrap = bundle.clone();
+    *wrap.wrapped_account_key.last_mut().unwrap() ^= 1;
+
+    for (what, bad) in [
+        ("generation", generation),
+        ("last generation", ceiling),
+        ("salt", salt),
+        ("kdf", kdf),
+        ("wrap", wrap),
+    ] {
+        let wrong = CoreError::WrongPassword;
+        assert_eq!(
+            change_password(&acc, &bad, PASSWORD, "new", KDF).unwrap_err(),
+            wrong,
+            "change_password: {what}"
+        );
+        assert_eq!(
+            rotate_account_key(&acc, &bad, PASSWORD).unwrap_err(),
+            wrong,
+            "rotate_account_key: {what}"
+        );
+        assert_eq!(
+            change_password_and_rotate_key(&acc, &bad, PASSWORD, "new", KDF).unwrap_err(),
+            wrong,
+            "change_password_and_rotate_key: {what}"
+        );
+        let mut target = bad.clone();
+        assert_eq!(
+            add_recovery_key(&acc, &mut target, PASSWORD).unwrap_err(),
+            wrong,
+            "add_recovery_key: {what}"
+        );
+        assert_eq!(target, bad);
+    }
+}
+
+#[test]
+fn change_password_needs_the_current_password() {
+    let (bundle, acc) = new_account();
+    assert_eq!(
+        change_password(&acc, &bundle, "not the password", "new", KDF).unwrap_err(),
+        CoreError::WrongPassword
+    );
+}
+
+/// A bundle with a recovery code, whose generation the server has set.
+fn recoverable_at(generation: u64) -> (AccountBundle, zeroize::Zeroizing<String>) {
+    let (mut bundle, acc) = new_account();
+    let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
+    bundle.generation = generation;
+    (bundle, code)
+}
+
+#[test]
+fn recovery_refuses_a_generation_that_jumps_too_far() {
+    assert_eq!(MAX_GENERATION_JUMP, 1 << 32);
+    // At least two million jumps before the ceiling.
+    const { assert!(MAX_GENERATION / MAX_GENERATION_JUMP >= 2_000_000) };
+
+    let (mut bundle, code) = recoverable_at(MAX_GENERATION);
+    let known = 1_000;
+    for (known, generation) in [
+        (None, MAX_GENERATION),
+        (None, MAX_GENERATION - 1),
+        (None, MAX_GENERATION_JUMP + 1),
+        (Some(known), MAX_GENERATION),
+        (Some(known), known + MAX_GENERATION_JUMP + 1),
+    ] {
+        bundle.generation = generation;
+        assert_eq!(
+            recover(&code, &bundle, known, "new", KDF).unwrap_err(),
+            CoreError::UntrustedGeneration,
+            "{known:?} {generation}"
+        );
+    }
+    // Not the error of a wrong code, whatever the code is.
+    assert_eq!(
+        recover("0000", &bundle, None, "new", KDF).unwrap_err(),
+        CoreError::UntrustedGeneration
+    );
+    bundle.generation = 2;
+    assert_eq!(
+        recover("0000", &bundle, None, "new", KDF).unwrap_err(),
+        CoreError::WrongPassword
+    );
+}
+
+#[test]
+fn recovery_refuses_a_rollback() {
+    let (mut bundle, code) = recoverable_at(9);
+    for generation in [1, 8] {
+        bundle.generation = generation;
+        assert_eq!(
+            recover(&code, &bundle, Some(9), "new", KDF).unwrap_err(),
+            CoreError::UntrustedGeneration
+        );
+    }
+    // The known one itself, and a later one, are accepted.
+    for generation in [9, 10] {
+        bundle.generation = generation;
+        let (recovered, _) = recover(&code, &bundle, Some(9), "new", KDF).unwrap();
+        assert_eq!(recovered.generation, generation + 1);
+    }
+}
+
+#[test]
+fn the_account_stays_usable_after_the_highest_accepted_recovery() {
+    let known = 1_000;
+    for (known, generation) in [
+        (None, MAX_GENERATION_JUMP),
+        (Some(known), known + MAX_GENERATION_JUMP),
+        // A high but legitimate value: the caller says that it knows it.
+        (Some(MAX_GENERATION - 9), MAX_GENERATION - 9),
+    ] {
+        let (bundle, code) = recoverable_at(generation);
+        let (bundle, acc) = recover(&code, &bundle, known, "one", KDF).unwrap();
+        assert_eq!(bundle.generation, generation + 1);
+        let (bundle, acc) = change_password(&acc, &bundle, "one", "two", KDF).unwrap();
+        let (bundle, acc, _) = rotate_account_key(&acc, &bundle, "two").unwrap();
+        let (mut bundle, acc, _) =
+            change_password_and_rotate_key(&acc, &bundle, "two", "three", KDF).unwrap();
+        // And it can be recovered again, from what it knows now.
+        let trusted = bundle.generation;
+        let code = add_recovery_key(&acc, &mut bundle, "three").unwrap();
+        let (bundle, _) = recover(&code, &bundle, Some(trusted), "four", KDF).unwrap();
+        assert_eq!(bundle.generation, generation + 6);
+        unlock("four", &bundle).unwrap();
+    }
+}
+
+#[test]
 fn compare_bundles_tells_older_same_newer_and_fork() {
     let (first, acc) = new_account();
-    let (second, _) = change_password(&acc, &first, "two", KDF).unwrap();
+    let (second, _) = change_password(&acc, &first, PASSWORD, "two", KDF).unwrap();
     assert_eq!(compare_bundles(&first, &first), Ok(BundleAge::Same));
     assert_eq!(compare_bundles(&first, &second), Ok(BundleAge::Newer));
     assert_eq!(compare_bundles(&second, &first), Ok(BundleAge::Older));
 
     // Two devices made a second generation, each its own.
-    let (other_second, _) = change_password(&acc, &first, "two", KDF).unwrap();
+    let (other_second, _) = change_password(&acc, &first, PASSWORD, "two", KDF).unwrap();
     assert_eq!(compare_bundles(&second, &other_second), Ok(BundleAge::Fork));
     // Any difference counts, even in a field the password wrap does not cover.
     let mut stripped = second.clone();
@@ -859,7 +1013,7 @@ fn change_password_and_rotate_key_changes_both_at_once() {
         CoreError::WrongPassword
     );
     assert!(new_bundle.recovery_wrapped_account_key.is_none());
-    assert_malformed(recover(&old_code, &new_bundle, "pw", KDF), "old code");
+    assert_malformed(recover(&old_code, &new_bundle, None, "pw", KDF), "old code");
     assert_eq!(
         unlock("new password", &bundle).unwrap_err(),
         CoreError::WrongPassword
@@ -927,12 +1081,12 @@ fn devlist_root_differs_after_change_password() {
     let before = devlist_root(PASSWORD, &bundle).unwrap();
 
     // Another password.
-    let (changed, _) = change_password(&acc, &bundle, "another password", KDF).unwrap();
+    let (changed, _) = change_password(&acc, &bundle, PASSWORD, "another password", KDF).unwrap();
     let after = devlist_root("another password", &changed).unwrap();
     assert_ne!(before.public(), after.public());
 
     // The same password again still gives another root: the salt is new.
-    let (same_password, _) = change_password(&acc, &bundle, PASSWORD, KDF).unwrap();
+    let (same_password, _) = change_password(&acc, &bundle, PASSWORD, PASSWORD, KDF).unwrap();
     let again = devlist_root(PASSWORD, &same_password).unwrap();
     assert_ne!(before.public(), again.public());
 
@@ -950,7 +1104,7 @@ fn devlist_root_differs_after_recovery() {
     let (mut bundle, acc) = new_account();
     let before = devlist_root(PASSWORD, &bundle).unwrap();
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
-    let (recovered_bundle, _) = recover(&code, &bundle, PASSWORD, KDF).unwrap();
+    let (recovered_bundle, _) = recover(&code, &bundle, None, PASSWORD, KDF).unwrap();
     let after = devlist_root(PASSWORD, &recovered_bundle).unwrap();
     assert_ne!(before.public(), after.public());
 }

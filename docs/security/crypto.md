@@ -120,8 +120,12 @@ by one: `change_password`, `rotate_account_key`,
 `change_password_and_rotate_key`, `add_recovery_key` and `recover`. Its greatest
 value is 2^53 - 1, which a JavaScript number holds exactly. A value outside 1 to
 2^53 - 1 is `Malformed`, and so is an operation on a bundle that is at the
-maximum. `add_recovery_key` asks for the current password for this reason: a new
-generation means that the password wrap has to be sealed again.
+maximum. Each of these operations except `recover` takes the current password
+and opens the password wrap **before** it reads the generation, so a bundle whose
+authenticated fields were altered gives `WrongPassword`, not a new bundle.
+`add_recovery_key` needs the password for a second reason: a new generation means
+that the password wrap has to be sealed again. For `recover`, see
+[Recovery](#recovery).
 
 **Rollback.** A client that keeps the last bundle it accepted compares each
 received one with it (`compare_bundles`): older, same, newer, or a **fork**,
@@ -130,10 +134,6 @@ bundle, ask the user about a fork, and adopt a newer one only after unlocking
 it. A fork is not always an attack: two devices that change the account at the
 same time make one. **A browser without saved state cannot detect a rollback.**
 Whoever knows the master password can make a bundle of any generation.
-
-`change_password` does not take the current password, so it believes the
-`account_key_id` and `generation` of the bundle it is given. A bundle that was
-just received must be unlocked first.
 
 The `auth_key` is only returned by the account functions, after the account
 key has been unwrapped or created. That is an API convention: `derive_master_key`
@@ -174,6 +174,7 @@ Tests: `src/kdf.rs::subkeys_use_the_documented_info_labels`,
 `tests/account.rs::a_stale_account_key_is_never_sealed_again`,
 `tests/account.rs::every_operation_raises_the_generation_by_one`,
 `tests/account.rs::a_changed_generation_is_not_authentic`,
+`tests/account.rs::no_operation_builds_on_a_tampered_bundle`,
 `tests/account.rs::a_generation_out_of_range_is_malformed_everywhere`,
 `tests/account.rs::the_last_generation_unlocks_but_cannot_be_followed`,
 `tests/account.rs::compare_bundles_tells_older_same_newer_and_fork`,
@@ -737,6 +738,22 @@ the generation. Whoever stores the bundle can choose the number that `recover`
 reads, and so the generation of the recovered bundle (one more). `account_id` and
 `account_key_id` are authenticated.
 
+Without a limit, a hostile server could push that number to the maximum, and
+every later password change or key rotation would be refused for good. So
+`recover` takes `known_generation`, the last generation the client trusts (0 when
+it has none), and accepts only
+
+```text
+known_generation <= generation <= known_generation + 2^32
+```
+
+Anything else is `UntrustedGeneration`, which is not the error of a wrong code: it
+means a rollback, or a number the server made up. It is checked before the code.
+At least two million jumps of that size fit below 2^53 - 1. An account whose
+generation really is that high can still be recovered: the caller passes a
+generation that the user or another device vouches for. Without a known
+generation, a rollback cannot be noticed here either.
+
 Calling `add_recovery_key` again replaces the code in the bundle. An older
 bundle still opens with the older code. `change_password` keeps the code valid.
 `rotate_account_key` and `change_password_and_rotate_key` remove it; issue a new
@@ -750,6 +767,9 @@ Tests: `src/account.rs::code_known_answers`,
 `tests/account.rs::recover_sets_new_password`,
 `tests/account.rs::recovery_wrap_is_bound_to_account_id`,
 `tests/account.rs::recovery_reads_an_unauthenticated_generation`,
+`tests/account.rs::recovery_refuses_a_generation_that_jumps_too_far`,
+`tests/account.rs::recovery_refuses_a_rollback`,
+`tests/account.rs::the_account_stays_usable_after_the_highest_accepted_recovery`,
 `tests/account.rs::add_recovery_key_needs_the_password`,
 `tests/account.rs::change_password_keeps_recovery_key_valid`,
 `tests/account.rs::rotate_clears_recovery_key`,

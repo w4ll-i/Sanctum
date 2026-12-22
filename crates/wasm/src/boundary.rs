@@ -27,6 +27,7 @@ pub(crate) fn core_error(e: CoreError) -> JsValue {
     let code = match e {
         CoreError::WeakKdfParams => "WeakKdfParams",
         CoreError::WrongPassword => "WrongPassword",
+        CoreError::UntrustedGeneration => "UntrustedGeneration",
         CoreError::Decrypt => "Decrypt",
         CoreError::Malformed(_) => "Malformed",
         CoreError::InvalidSignature => "InvalidSignature",

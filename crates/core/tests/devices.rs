@@ -1926,7 +1926,8 @@ fn changing_the_master_password_rotates_the_root() {
         .unwrap();
 
     // The user changes the master password: new salt, new root.
-    let (new_bundle, _new_acc) = change_password(&acc, &bundle, "another password", kdf).unwrap();
+    let (new_bundle, _new_acc) =
+        change_password(&acc, &bundle, PASSWORD, "another password", kdf).unwrap();
     let root1 = devlist_root("another password", &new_bundle).unwrap();
     list.rotate_root(&root0, &root1, at(3)).unwrap();
     assert_eq!(list.current_root(), Some(&root1.public()));
@@ -1978,7 +1979,7 @@ fn recovery_starts_a_new_device_list() {
     .unwrap();
 
     let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
-    let (recovered, _) = recover(&code, &bundle, PASSWORD, kdf).unwrap();
+    let (recovered, _) = recover(&code, &bundle, None, PASSWORD, kdf).unwrap();
     let new_root = devlist_root(PASSWORD, &recovered).unwrap();
     assert_ne!(new_root.public(), old_root.public());
 

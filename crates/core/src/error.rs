@@ -17,6 +17,11 @@ pub enum CoreError {
     /// The master password does not unlock the account.
     #[error("wrong password")]
     WrongPassword,
+    /// The generation of an account bundle is too far from the one the caller
+    /// knows for a recovery to build on it (see
+    /// [`account::recover`](crate::account::recover)).
+    #[error("the generation of the account bundle cannot be trusted")]
+    UntrustedGeneration,
     /// Authenticated decryption failed.
     #[error("decryption failed")]
     Decrypt,
