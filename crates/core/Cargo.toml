@@ -1,0 +1,48 @@
+[package]
+name = "sanctum-core"
+description = "Sanctum v2 core: post-quantum hybrid crypto, vault format and sync engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Exposes `aead::seal_with_nonce` (caller-chosen nonce) for known-answer tests.
+# Never enable it in a shipped build: a reused nonce breaks XChaCha20-Poly1305.
+test-vectors = []
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+csv = "1.4.0"
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+# Used directly by `pairing` (the MAC of a join request); its `zeroize` feature also wipes the
+# HMAC/SHA-2 internal state, which holds the HKDF PRK.
+hmac = { version = "0.13.0", features = ["zeroize"] }
+# Not used directly: `ml_kem::SharedKey` is a hybrid-array `Array`, and `Zeroizing<SharedKey>` needs
+# its `zeroize` feature. ml-kem's own `zeroize` feature already enables it transitively (through
+# module-lattice); this explicit dependency is only a guard that keeps the feature on should that
+# transitive path ever change.
+hybrid-array = { version = "0.4.16", features = ["zeroize"] }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+quick-xml = "0.43.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11.3", features = ["zeroize"] }
+subtle = "2.6.1"
+thiserror = "2.0.21"
+unicode-normalization = "0.1.26"
+uuid = { version = "1.29.3", default-features = false, features = ["serde"] }
+x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+regex = "1.13.2"

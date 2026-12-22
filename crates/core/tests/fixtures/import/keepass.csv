@@ -1,0 +1,5 @@
+"Group","Title","Username","Password","URL","Notes","TOTP","Icon","Last Modified","Created"
+"Root","GitHub","octocat@example.com","gh-Pass-1!","https://github.com/login","work account","otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP","0","2024-01-01T00:00:00Z","2024-01-01T00:00:00Z"
+"Root/Personal","Café ""Le Grand"", Paris","zoë@exemple.fr","pa,ss""wörd'é","https://cafe.example.fr/connexion?lang=fr&x=1","Ligne un
+Ligne deux – déjà vu","","0","2024-01-01T00:00:00Z","2024-01-01T00:00:00Z"
+"Root/Work/Clients","Acme Intranet","jdoe","Acme-Pass-3","https://intranet.acme.example/","","","0","2024-01-01T00:00:00Z","2024-01-01T00:00:00Z"

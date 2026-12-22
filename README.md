@@ -11,7 +11,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](https://react.dev)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](https://docker.com)
-[![License](https://img.shields.io/badge/license-Proprietary-red)](#license)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](#license)
 
 Sanctum stores **only encrypted blobs**. Your master password and vault keys never leave your device.
 
@@ -172,9 +172,9 @@ sanctum/
 
 ## License
 
-© 2026 Wall-E — All rights reserved.
+Copyright (C) 2026 Wall-E
 
-Source code is public for **viewing and evaluation only**. Copying, using, or redistributing this code in any form is not permitted. See [LICENSE](LICENSE) for details.
+Sanctum is free software, licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). You may use, modify and redistribute it. If you distribute a modified version, or let others use one over a network, you must offer them its source code under the same licence. It comes with no warranty.
 
 ---
 

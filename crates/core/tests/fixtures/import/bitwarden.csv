@@ -1,0 +1,5 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+,1,login,GitHub,work account,,0,https://github.com/login,octocat@example.com,gh-Pass-1!,otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP
+Personal,,login,"Café ""Le Grand"", Paris","Ligne un
+Ligne deux – déjà vu",PIN: 4242,0,https://cafe.example.fr/connexion?lang=fr&x=1,zoë@exemple.fr,"pa,ss""wörd'é",
+Work/Clients,,login,Acme Intranet,,,0,https://intranet.acme.example/,jdoe,Acme-Pass-3,

@@ -1,0 +1,29 @@
+[package]
+name = "sanctum-wasm"
+description = "JavaScript bindings of sanctum-core (WebAssembly)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Exports the `testVector*` functions replayed by `tests/parity.mjs`. Never
+# enable it in a shipped build (it turns on the core's caller-chosen nonce).
+test-vectors = ["sanctum-core/test-vectors"]
+
+[dependencies]
+js-sys = "0.3.107"
+sanctum-core = { path = "../core" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+wasm-bindgen = "0.2.130"
+zeroize = "1.9.2"
+
+# The core asks getrandom for randomness; on wasm32-unknown-unknown the source
+# (`crypto.getRandomValues`) has to be chosen by the final crate, here.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4.4", features = ["wasm_js"] }
