@@ -1,0 +1,5 @@
+"url","username","password","httpRealm","formActionOrigin","guid","timeCreated","timeLastUsed","timePasswordChanged"
+"https://github.com","octocat@example.com","gh-Pass-1!",,"https://github.com","{aaaaaaaa-0000-4000-8000-000000000001}","1700000000000","1700000000000","1700000000000"
+"https://cafe.example.fr","zoë@exemple.fr","pa,ss""wörd'é","Zone privée
+Administration",,"{aaaaaaaa-0000-4000-8000-000000000002}","1700000000000","1700000000000","1700000000000"
+"https://intranet.acme.example:8443","jdoe","Acme-Pass-3",,"","{aaaaaaaa-0000-4000-8000-000000000003}","1700000000000","1700000000000","1700000000000"

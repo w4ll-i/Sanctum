@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "exportedAt": 1700000000000,
+  "user": {
+    "email": "v1@example.com",
+    "username": "v1user"
+  },
+  "kdfParams": {
+    "algorithm": "argon2id",
+    "iterations": 3,
+    "memory": 65536,
+    "parallelism": 4,
+    "salt": "f8b76732327fdee4d08160d2cb18c96e03a009b17a0c1553969ddce6c0527c95"
+  },
+  "protectedSymmetricKey": "7R+T5LbigSNe1LHA6tqLUXF5tBo/MhG3np8WQtjq+6iQoKjETOUTmcftZPlHe1jAICky/5kIbRfsd1Xj",
+  "items": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "type": "login",
+      "encrypted_data": "aUdaZ4KIeiBc1/0Jw8jY7j+5ldPFJCRaP6XxWVD4amIgQTmMitpas2gzerq2cpq8aRPy55Wt4MqmzQVWksA1T3O6mtHpcHcY/9551v3E/Gd+rCXQ1/77UxASKiMGEFhyVyfgDJ+cu6PE4QIBJWudrOoiSUqnnMPIYPLjkCKgJxMdJikllRbCrP9WJ15iU8l/qbbuFMawEVKLoahTvyKgGEs0dTbDpIWMtSCz/pe8g9Mac0oezGyegDqyehyPx4z2fXYuSAEBJA3QqAZAo+e6KljdZb7Wy5/w4C7+sGrLrkeSAhk7bR9x/oXK9Cyqlf2Vjb/zAk6ygX6mfscIDwES+OAEdn6JNfkz/b1YOCFEcX+vVKsLw3xrJVECjn989aLnLA/Xayy+rrAPYH/Zh5ZdkH+rPDGjffVVz6wjNYyYpAvuZh5+tMBPqvjxN6e1OctOw4ZU3cBixLsy2qgN1OKGjXSH1/n0aGLSqyG74i9OkCGkGsK4j6TrVJjFwkqocaWCGo+WyQoY3G+DeOs=",
+      "created_at": 1700000000000,
+      "updated_at": 1700000000000
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "type": "note",
+      "encrypted_data": "hHm2RTw9XAE0NgRTUTbk4kYH986L9t8I3vT7wYz/wzLt6pNMmjSLQIXGHjCHeiDzlthMlcitpeSO3o+rYe2U+2OPvQtLbBKbBCDMYqfRYIawKFg5ovLqowpZGYZc0ZQOcVajaBQ7PFuNP+01L4feYURd3xsmloDrVEtk",
+      "created_at": 1700000000000,
+      "updated_at": 1700000000000
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "type": "card",
+      "encrypted_data": "+oZLQiUk6Q/HHuXeEJ222seMi0UEJ8bnvuyjis+/X6G5UinrYyg7FfDArT0l1NMDJTsKlvFcbIndhYkvMANbtomR5Xc1sT08+5W7jhJGQMxKDMRLzZH9guU7wQLoSF5azRRoMcvHeKFnq1ol30fOfjxFyO/9NGjBfKyCbKSPxlRa9gJL/gBuSiS2DVbYT+hPOSKZAwzwt8m/EnVyMVsnP3DM0ua2qWbbgEYD5CqNlmqP2OQuzocjdLWa2BtCU3UrzUI=",
+      "created_at": 1700000000000,
+      "updated_at": 1700000000000
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000004",
+      "type": "identity",
+      "encrypted_data": "Qiiw+vnoZHsvq5K4TElVjA/0nca3o3SdlJ4f1r4wAMMFPLycjhqqOnXKai01sdTHbgupQhejtKC0LT4E9/gEi30SqQu0DUBplz6J3KUf5jtbdHereNj9stylmeE1ufYdA3e45ICjSpy2MBdz0r9F0O8BWxEL3HacOOR43qZXWJfROMxI1I5DNiD7UurCmb8f93dvPwDipxh5+u8hbt4CRl6V4ysFpxiywlJfLKDwn7INnTg9ZykQrCgZ4BCN+2oVj34INr+qRq2YLB+0bgoiChue2tnsL6y9NoItBPfD5FK0P8/Iw6utoDUf1VkUB1x9ooc/YMJq2jLezbWbBLkJ7wWhGH2p8TZrGvbo6uNdOY/+",
+      "created_at": 1700000000000,
+      "updated_at": 1700000000000
+    }
+  ]
+}

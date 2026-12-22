@@ -1,0 +1,5 @@
+﻿name,url,username,password,note
+GitHub,https://github.com/login,octocat@example.com,gh-Pass-1!,work account
+"Café ""Le Grand"", Paris",https://cafe.example.fr/connexion?lang=fr&x=1,zoë@exemple.fr,"pa,ss""wörd'é","Ligne un
+Ligne deux – déjà vu"
+Acme Intranet,https://intranet.acme.example/,jdoe,Acme-Pass-3,

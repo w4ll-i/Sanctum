@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+	<Meta>
+		<Generator>KeePass</Generator>
+		<RecycleBinEnabled>True</RecycleBinEnabled>
+		<RecycleBinUUID>YmluYmluYmluYmluYmluYg==</RecycleBinUUID>
+	</Meta>
+	<Root>
+		<Group>
+			<UUID>cm9vdHJvb3Ryb290cm9vdA==</UUID>
+			<Name>Database</Name>
+			<Entry>
+				<UUID>ZW50cnkxZW50cnkxZW50cg==</UUID>
+				<String><Key>Notes</Key><Value>work account</Value></String>
+				<String><Key>Password</Key><Value ProtectInMemory="True">gh-Pass-1!</Value></String>
+				<String><Key>Title</Key><Value>GitHub</Value></String>
+				<String><Key>URL</Key><Value>https://github.com/login</Value></String>
+				<String><Key>UserName</Key><Value>octocat@example.com</Value></String>
+				<String><Key>otp</Key><Value ProtectInMemory="True">otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP</Value></String>
+				<History>
+					<Entry>
+						<String><Key>Title</Key><Value>GitHub (old)</Value></String>
+						<String><Key>Password</Key><Value>old-password</Value></String>
+					</Entry>
+				</History>
+			</Entry>
+			<Group>
+				<UUID>cGVyc29uYWxwZXJzb25hbA==</UUID>
+				<Name>Personal</Name>
+				<Entry>
+					<String><Key>Title</Key><Value>Café &quot;Le Grand&quot;, Paris</Value></String>
+					<String><Key>UserName</Key><Value>zoë@exemple.fr</Value></String>
+					<String><Key>Password</Key><Value ProtectInMemory="True">pa,ss&quot;wörd&apos;&#xE9;</Value></String>
+					<String><Key>URL</Key><Value>https://cafe.example.fr/connexion?lang=fr&amp;x=1</Value></String>
+					<String><Key>Notes</Key><Value>Ligne un
+Ligne deux – déjà vu</Value></String>
+					<String><Key>PIN</Key><Value ProtectInMemory="True">4242</Value></String>
+				</Entry>
+			</Group>
+			<Group>
+				<UUID>d29ya3dvcmt3b3Jrd29yaw==</UUID>
+				<Name>Work</Name>
+				<Group>
+					<UUID>Y2xpZW50c2NsaWVudHNjbA==</UUID>
+					<Name>Clients</Name>
+					<Entry>
+						<String><Key>Title</Key><Value>Acme Intranet</Value></String>
+						<String><Key>UserName</Key><Value>jdoe</Value></String>
+						<String><Key>Password</Key><Value>Acme-Pass-3</Value></String>
+						<String><Key>URL</Key><Value>https://intranet.acme.example/</Value></String>
+						<String><Key>Notes</Key><Value /></String>
+					</Entry>
+				</Group>
+			</Group>
+			<Group>
+				<UUID>YmluYmluYmluYmluYmluYg==</UUID>
+				<Name>Recycle Bin</Name>
+				<Entry>
+					<String><Key>Title</Key><Value>Deleted thing</Value></String>
+					<String><Key>Password</Key><Value>deleted-password</Value></String>
+				</Entry>
+			</Group>
+		</Group>
+		<DeletedObjects />
+	</Root>
+</KeePassFile>

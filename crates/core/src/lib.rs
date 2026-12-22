@@ -7,6 +7,7 @@ pub mod devices;
 mod encoding;
 pub mod error;
 pub mod identity;
+pub mod import;
 pub mod kdf;
 pub mod pairing;
 pub mod secret;

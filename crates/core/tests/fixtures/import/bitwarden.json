@@ -1,0 +1,33 @@
+{
+  "encrypted": false,
+  "folders": [
+    { "id": "f-personal", "name": "Personal" },
+    { "id": "f-clients", "name": "Work/Clients" },
+    { "id": "f-empty", "name": "Empty folder" }
+  ],
+  "items": [
+    {
+      "id": "i-1", "organizationId": null, "folderId": null, "type": 1, "reprompt": 0,
+      "name": "GitHub", "notes": "work account", "favorite": true,
+      "login": {
+        "uris": [{ "match": null, "uri": "https://github.com/login" }],
+        "username": "octocat@example.com", "password": "gh-Pass-1!",
+        "totp": "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP"
+      },
+      "collectionIds": null
+    },
+    {
+      "id": "i-2", "folderId": "f-personal", "type": 1, "name": "Café \"Le Grand\", Paris",
+      "notes": "Ligne un\nLigne deux – déjà vu", "favorite": false,
+      "fields": [{ "name": "PIN", "value": "4242", "type": 1 }],
+      "login": {
+        "uris": [{ "uri": "https://cafe.example.fr/connexion?lang=fr&x=1" }],
+        "username": "zoë@exemple.fr", "password": "pa,ss\"wörd'é", "totp": null
+      }
+    },
+    {
+      "id": "i-3", "folderId": "f-clients", "type": 1, "name": "Acme Intranet", "notes": null,
+      "login": { "uris": [{ "uri": "https://intranet.acme.example/" }], "username": "jdoe", "password": "Acme-Pass-3" }
+    }
+  ]
+}
