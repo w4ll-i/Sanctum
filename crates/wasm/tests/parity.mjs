@@ -130,6 +130,42 @@ for (const lineage of [
 }
 opened.free();
 
+// The bundle names its account key, and says how many bundles came before it.
+const nativeBundle = plain(native.bundle);
+const hexOf = (base64) => Buffer.from(base64, "base64url").toString("hex");
+assert.equal(
+  sanctum.testVectorHkdf32(native.keys.account_key_hex, "sanctum/v2/account-key-id").slice(0, 32),
+  hexOf(nativeBundle.account_key_id),
+);
+assert.equal(nativeBundle.generation, 1);
+// Both are authenticated by the password wrap.
+for (const altered of [
+  { generation: 2 },
+  { generation: Number.MAX_SAFE_INTEGER },
+  { account_key_id: flipped(nativeBundle.account_key_id) },
+]) {
+  throwsCode(
+    () => Vault.unlock(native.password, JSON.stringify({ ...nativeBundle, ...altered })),
+    "WrongPassword",
+  );
+}
+const age = (known, received) => sanctum.compareBundles(JSON.stringify(known), JSON.stringify(received));
+const nextBundle = { ...nativeBundle, generation: 2 };
+assert.equal(age(nativeBundle, nativeBundle), "same");
+assert.equal(age(nativeBundle, nextBundle), "newer");
+assert.equal(age(nextBundle, nativeBundle), "older");
+assert.equal(age(nativeBundle, { ...nativeBundle, wrapped_account_key: "AAAA" }), "fork");
+// Out of range, 2^53 included.
+for (const generation of [0, -1, 1.5, 2 ** 53, null, "1"]) {
+  const bad = { ...nativeBundle, generation };
+  throwsCode(() => age(nativeBundle, bad), "Malformed");
+  throwsCode(() => Vault.unlock(native.password, JSON.stringify(bad)), "Malformed");
+}
+throwsCode(
+  () => age(nativeBundle, { ...nativeBundle, account_id: "00000000-0000-4000-8000-000000000000" }),
+  "Malformed",
+);
+
 // --- public API -------------------------------------------------------------
 
 const kdf = JSON.stringify({ m_kib: 65536, t: 3, p: 1 });
@@ -405,8 +441,13 @@ assert.deepEqual(JSON.parse(sanctum.parseOffer(uri)), offer);
   );
   present(live);
   open.lock();
-  const aad = (prefix, uuid) =>
-    Buffer.concat([Buffer.from(prefix), bytes(uuid.replaceAll("-", ""))]).toString("hex");
+  const aad = (prefix, uuid, ...rest) =>
+    Buffer.concat([Buffer.from(prefix), bytes(uuid.replaceAll("-", "")), ...rest]).toString("hex");
+  const u64 = (n) => {
+    const buffer = Buffer.alloc(8);
+    buffer.writeBigUInt64BE(BigInt(n));
+    return buffer;
+  };
   const unseal = (key, envelope, context) =>
     helper.api.testVectorOpen(key, Buffer.from(envelope, "base64url").toString("hex"), context);
   const freshItemKey = unseal(
@@ -429,7 +470,16 @@ assert.deepEqual(JSON.parse(sanctum.parseOffer(uri)), offer);
     master,
     wrap,
     auth: helper.api.testVectorHkdf32(master, "sanctum/v2/auth"),
-    account: unseal(wrap, made.wrapped_account_key, aad("sanctum/v2/account", made.account_id)),
+    account: unseal(
+      wrap,
+      made.wrapped_account_key,
+      aad(
+        "sanctum/v2/account",
+        made.account_id,
+        Buffer.from(made.account_key_id, "base64url"),
+        u64(made.generation),
+      ),
+    ),
   };
   present({ account: fresh.account, auth: fresh.auth });
   created.lock();

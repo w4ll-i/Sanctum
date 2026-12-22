@@ -1977,7 +1977,7 @@ fn recovery_starts_a_new_device_list() {
     )
     .unwrap();
 
-    let code = add_recovery_key(&acc, &mut bundle);
+    let code = add_recovery_key(&acc, &mut bundle, PASSWORD).unwrap();
     let (recovered, _) = recover(&code, &bundle, PASSWORD, kdf).unwrap();
     let new_root = devlist_root(PASSWORD, &recovered).unwrap();
     assert_ne!(new_root.public(), old_root.public());

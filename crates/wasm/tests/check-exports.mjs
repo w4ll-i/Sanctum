@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 
 const FUNCTIONS = [
   "Vault",
+  "compareBundles",
   "generatePassphrase",
   "generatePassword",
   "hibpCount",

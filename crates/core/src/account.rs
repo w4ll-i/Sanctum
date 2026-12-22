@@ -13,12 +13,53 @@
 //! key itself is suspected to be compromised.
 //!
 //! [`AccountBundle`] is the part that is stored (server side or on disk): it
-//! holds no secret, only the salt, the KDF parameters and the two wrapped
-//! copies of the account key. Both wraps are bound to `account_id` through the
-//! AEAD associated data, so a wrap cannot be moved to another account:
+//! holds no secret, only the salt, the KDF parameters, the two wrapped copies of
+//! the account key, an identifier of that key and a counter. The wraps are bound
+//! to their context through the AEAD associated data:
 //!
-//! - `wrapped_account_key`: AAD `b"sanctum/v2/account" || account_id`
-//! - `recovery_wrapped_account_key`: AAD `b"sanctum/v2/account-recovery" || account_id`
+//! - `wrapped_account_key`: AAD `b"sanctum/v2/account" || account_id ||
+//!   account_key_id || generation` (`generation` as a big-endian `u64`)
+//! - `recovery_wrapped_account_key`: AAD `b"sanctum/v2/account-recovery" ||
+//!   account_id || account_key_id`
+//!
+//! So a wrap cannot be moved to another account, and whoever stores the bundle
+//! cannot change its `account_key_id` or, for somebody who opens it with the
+//! password, its `generation`.
+//!
+//! # The account key identifier
+//!
+//! `account_key_id` is the first 16 bytes of `HKDF-SHA-512(account key,
+//! "sanctum/v2/account-key-id")`. It is public and says *which* account key the
+//! bundle holds, so that a device that still has an older one in memory (another
+//! device rotated the key) finds out: every function here that takes an
+//! [`UnlockedAccount`] and a bundle refuses the pair with
+//! [`CoreError::Malformed`] when they do not belong together, instead of
+//! sealing the old key again.
+//!
+//! # The generation
+//!
+//! `generation` starts at 1 and every operation that makes a new bundle raises
+//! it by one, up to [`MAX_GENERATION`]. A client that remembers the last bundle
+//! it accepted uses [`compare_bundles`] to notice one that is older, or a second
+//! one with the same generation. A client that remembers nothing (a browser on
+//! its first visit) **cannot** notice that it was given an old bundle.
+//!
+//! [`recover`] opens the recovery wrap, which is not bound to the generation: it
+//! could only be sealed again with the recovery code, which nobody keeps. **The
+//! generation read during a recovery is therefore unauthenticated**: whoever
+//! stores the bundle can choose it, and with it the generation of the recovered
+//! bundle.
+//!
+//! # After a theft
+//!
+//! When a device was stolen or the password has leaked, use
+//! [`change_password_and_rotate_key`]. Never do it with [`change_password`] and
+//! [`rotate_account_key`] one after the other: the bundle in between opens with
+//! the new password to the *old* account key (or with the old password to the
+//! new one), and if it is published, whoever keeps a copy can serve it later.
+//!
+//! After [`rotate_account_key`] alone, the current password also opens the
+//! bundles from before the rotation, to the old account key.
 //!
 //! # The `auth_key` only comes out of an account
 //!
@@ -46,11 +87,13 @@
 //! # Preconditions shared by the functions taking an [`UnlockedAccount`]
 //!
 //! The `acc` argument must be the account obtained from the *same* `bundle`
-//! (through [`create_account`], [`unlock`], [`change_password`], [`recover`]
-//! or [`rotate_account_key`]). The account id is checked; the key itself can
-//! only be checked where the password is at hand ([`rotate_account_key`]).
-//! Keep `acc` and `bundle` in step: always replace both by the pair a function
-//! returns.
+//! (the account id and the account key identifier are checked). A bundle that
+//! was just received has to be opened with [`unlock`] first: nothing else
+//! authenticates its `account_key_id` and `generation`, and [`change_password`],
+//! which does not take the current password, believes them. Keep `acc` and
+//! `bundle` in step: always replace both by the pair a function returns.
+
+use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -71,11 +114,16 @@ const ACCOUNT_AAD: &[u8] = b"sanctum/v2/account";
 const RECOVERY_AAD: &[u8] = b"sanctum/v2/account-recovery";
 /// HKDF `info` deriving the recovery wrap key from the recovery code bytes.
 const RECOVERY_INFO: &[u8] = b"sanctum/v2/recovery";
+/// HKDF `info` deriving the public identifier of an account key.
+const KEY_ID_INFO: &[u8] = b"sanctum/v2/account-key-id";
+/// The greatest [`AccountBundle::generation`]: 2^53 - 1, the greatest integer
+/// that a JavaScript number holds exactly.
+pub const MAX_GENERATION: u64 = (1 << 53) - 1;
 
 /// Everything needed to unlock an account, in a form that can be stored and
 /// synchronized freely: it contains no secret.
 ///
-/// In JSON, `salt` and the wrapped keys are URL-safe base64 without padding,
+/// In JSON, `account_key_id`, `salt` and the wrapped keys are URL-safe base64 without padding,
 /// and `account_id` is the hyphenated UUID string.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AccountBundle {
@@ -83,6 +131,14 @@ pub struct AccountBundle {
     pub version: u8,
     /// Identifier of the account, bound into both wraps.
     pub account_id: Uuid,
+    /// How many bundles this account has had, from 1 to [`MAX_GENERATION`]:
+    /// raised by every operation that makes a new one. Bound into the password
+    /// wrap only (see the module documentation).
+    pub generation: u64,
+    /// Which account key the wraps hold (see the module documentation). Public,
+    /// bound into both wraps.
+    #[serde(with = "crate::encoding::base64_array")]
+    pub account_key_id: [u8; 16],
     /// Argon2id salt, random per password.
     #[serde(with = "crate::encoding::base64_array")]
     pub salt: [u8; 32],
@@ -132,28 +188,25 @@ pub fn create_account(
     kdf: KdfParams,
 ) -> Result<(AccountBundle, UnlockedAccount), CoreError> {
     let account_id = random_account_id();
-    seal_account(account_id, SecretKey32::random(), password, kdf, None)
+    seal_account(account_id, 1, SecretKey32::random(), password, kdf, None)
 }
 
 /// Unlocks an account with its master password.
 ///
 /// # Errors
 ///
-/// - [`CoreError::Malformed`] if the bundle version is not `2`, the wrapped key
-///   is not a valid envelope, or it does not hold a 32-byte key.
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is not between 1 and [`MAX_GENERATION`], the wrapped key is not a valid
+///   envelope, or it does not hold the 32-byte key that `account_key_id` names.
 /// - [`CoreError::WeakKdfParams`] if the bundle's KDF parameters are outside
 ///   the accepted range.
 /// - [`CoreError::WrongPassword`] if the password is wrong, or the bundle was
-///   tampered with (including a changed `account_id`): the two cannot be told
-///   apart.
+///   tampered with (including a changed `account_id`, `account_key_id` or
+///   `generation`): the two cannot be told apart.
 pub fn unlock(password: &str, bundle: &AccountBundle) -> Result<UnlockedAccount, CoreError> {
-    check_version(bundle)?;
+    check_bundle(bundle)?;
     let SubKeys { wrap_key, auth_key } = derive_keys(password, &bundle.salt, &bundle.kdf)?;
-    let account_key = unwrap_account_key(
-        &wrap_key,
-        &bundle.wrapped_account_key,
-        &account_aad(&bundle.account_id),
-    )?;
+    let account_key = open_password_wrap(&wrap_key, bundle)?;
     Ok(UnlockedAccount {
         account_id: bundle.account_id,
         account_key,
@@ -187,8 +240,9 @@ pub fn unlock(password: &str, bundle: &AccountBundle) -> Result<UnlockedAccount,
 ///
 /// # Password changes and recovery
 ///
-/// The salt is new at every [`change_password`] and [`recover`], so the root
-/// changes with them. After a password change, the user rotates the device
+/// The salt is new at every [`change_password`],
+/// [`change_password_and_rotate_key`] and [`recover`], so the root changes with
+/// them. After a password change, the user rotates the device
 /// list's root (`DeviceList::rotate_root`, called with the old and the new
 /// root) so that the new one is accepted and the old one retires.
 ///
@@ -200,22 +254,19 @@ pub fn unlock(password: &str, bundle: &AccountBundle) -> Result<UnlockedAccount,
 ///
 /// # Errors
 ///
-/// - [`CoreError::Malformed`] if the bundle version is not `2`, the wrapped key
-///   is not a valid envelope, or it does not hold a 32-byte key.
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is not between 1 and [`MAX_GENERATION`], the wrapped key is not a valid
+///   envelope, or it does not hold the 32-byte key that `account_key_id` names.
 /// - [`CoreError::WeakKdfParams`] if the bundle's KDF parameters are outside
 ///   the accepted range.
 /// - [`CoreError::WrongPassword`] if the password is wrong, or the bundle was
 ///   tampered with (the two cannot be told apart).
 pub fn devlist_root(password: &str, bundle: &AccountBundle) -> Result<DeviceIdentity, CoreError> {
-    check_version(bundle)?;
+    check_bundle(bundle)?;
     let master = derive_master_key(password, &bundle.salt, &bundle.kdf)?;
     let SubKeys { wrap_key, .. } = derive_subkeys(&master);
     // Only the proof matters: the account key is wiped as soon as it is dropped.
-    let _account_key = unwrap_account_key(
-        &wrap_key,
-        &bundle.wrapped_account_key,
-        &account_aad(&bundle.account_id),
-    )?;
+    let _account_key = open_password_wrap(&wrap_key, bundle)?;
     Ok(DeviceIdentity::from_seed(devlist_root_seed(&master)))
 }
 
@@ -226,13 +277,17 @@ pub fn devlist_root(password: &str, bundle: &AccountBundle) -> Result<DeviceIden
 /// stays as it is and an existing recovery key stays valid. The returned
 /// account has a new `auth_key` (it follows the password).
 ///
-/// `acc` must come from `bundle` (see the module documentation).
+/// Not for use after a theft: see [`change_password_and_rotate_key`].
+///
+/// `acc` must come from `bundle`, and `bundle` must have been unlocked (see the
+/// module documentation).
 ///
 /// # Errors
 ///
 /// - [`CoreError::WeakKdfParams`] if `kdf` is outside the accepted range.
-/// - [`CoreError::Malformed`] if the bundle version is not `2` or `acc` does
-///   not belong to `bundle`.
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is out of range or already [`MAX_GENERATION`], or `acc` does not belong to
+///   `bundle` (another account, or another account key).
 ///
 /// # Panics
 ///
@@ -243,11 +298,12 @@ pub fn change_password(
     new_password: &str,
     kdf: KdfParams,
 ) -> Result<(AccountBundle, UnlockedAccount), CoreError> {
-    check_version(bundle)?;
     check_same_account(acc, bundle)?;
+    let generation = next_generation(bundle)?;
     kdf.validate()?;
     seal_account(
         bundle.account_id,
+        generation,
         duplicate(&acc.account_key),
         new_password,
         kdf,
@@ -265,27 +321,47 @@ pub fn change_password(
 /// The code is returned in a buffer that is wiped when dropped (it derefs to
 /// `&str`).
 ///
-/// `acc` must come from `bundle` (see the module documentation).
+/// `password` is the current master password: the new bundle has a new
+/// generation, so its password wrap has to be sealed again. (Keeping the
+/// generation would make two different bundles with the same one, which
+/// [`compare_bundles`] reports as a fork.) The password, salt, account key and
+/// `auth_key` do not change, so `acc` stays valid.
+///
+/// `acc` must come from `bundle` (see the module documentation). `bundle` is
+/// only changed on success.
+///
+/// # Errors
+///
+/// - [`CoreError::WrongPassword`] if `password` does not unlock `bundle`.
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is out of range or already [`MAX_GENERATION`], or `acc` does not belong to
+///   `bundle` (another account, or another account key).
+/// - [`CoreError::WeakKdfParams`] if the bundle's KDF parameters are outside
+///   the accepted range.
 ///
 /// # Panics
 ///
-/// - Panics if the OS random number generator is unavailable.
-/// - In debug builds, panics if `acc` does not belong to `bundle` (different
-///   `account_id`): this function cannot report an error, and the mismatch is a
-///   programming error, not external input.
-pub fn add_recovery_key(acc: &UnlockedAccount, bundle: &mut AccountBundle) -> Zeroizing<String> {
-    debug_assert_eq!(
-        acc.account_id, bundle.account_id,
-        "unlocked account does not belong to this bundle"
-    );
+/// Panics if the OS random number generator is unavailable.
+pub fn add_recovery_key(
+    acc: &UnlockedAccount,
+    bundle: &mut AccountBundle,
+    password: &str,
+) -> Result<Zeroizing<String>, CoreError> {
+    check_same_account(acc, bundle)?;
+    let generation = next_generation(bundle)?;
+    let SubKeys { wrap_key, .. } = derive_keys(password, &bundle.salt, &bundle.kdf)?;
+    let account_key = open_password_wrap(&wrap_key, bundle)?;
+
     let code_bytes = SecretKey32::random();
-    let wrap_key = hkdf32(code_bytes.expose(), RECOVERY_INFO);
+    let recovery_wrap_key = hkdf32(code_bytes.expose(), RECOVERY_INFO);
+    bundle.generation = generation;
+    bundle.wrapped_account_key = seal(&wrap_key, account_key.expose(), &account_aad(bundle));
     bundle.recovery_wrapped_account_key = Some(seal(
-        &wrap_key,
-        acc.account_key.expose(),
-        &recovery_aad(&bundle.account_id),
+        &recovery_wrap_key,
+        account_key.expose(),
+        &recovery_aad(bundle),
     ));
-    encode_recovery_code(code_bytes.expose())
+    Ok(encode_recovery_code(code_bytes.expose()))
 }
 
 /// Regains access to the account with the recovery code, and sets a new
@@ -296,14 +372,20 @@ pub fn add_recovery_key(acc: &UnlockedAccount, bundle: &mut AccountBundle) -> Ze
 /// account key is unchanged, so the vault stays as it is and the same recovery
 /// code keeps working.
 ///
+/// **The generation of `bundle` is not authenticated here** (see the module
+/// documentation): the new bundle's is one more than whatever `bundle` says. A
+/// client that remembers a bundle should compare it with this one first
+/// ([`compare_bundles`]).
+///
 /// # Errors
 ///
 /// - [`CoreError::WrongPassword`] if the code is not a well-formed recovery
 ///   code (bad character, wrong length) or does not unlock this account. The
 ///   two cases are deliberately not told apart.
-/// - [`CoreError::Malformed`] if the bundle version is not `2`, the bundle has
-///   no recovery key, or the stored wrap is not a valid envelope holding a
-///   32-byte key.
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is out of range or already [`MAX_GENERATION`], the bundle has no recovery
+///   key, or the stored wrap is not a valid envelope holding the 32-byte key
+///   that `account_key_id` names.
 /// - [`CoreError::WeakKdfParams`] if `kdf` is outside the accepted range.
 ///
 /// # Panics
@@ -315,7 +397,7 @@ pub fn recover(
     new_password: &str,
     kdf: KdfParams,
 ) -> Result<(AccountBundle, UnlockedAccount), CoreError> {
-    check_version(bundle)?;
+    let generation = next_generation(bundle)?;
     kdf.validate()?;
     let envelope = bundle
         .recovery_wrapped_account_key
@@ -323,9 +405,15 @@ pub fn recover(
         .ok_or_else(|| CoreError::Malformed("account has no recovery key".into()))?;
     let code_bytes = decode_recovery_code(code).ok_or(CoreError::WrongPassword)?;
     let wrap_key = hkdf32(code_bytes.expose(), RECOVERY_INFO);
-    let account_key = unwrap_account_key(&wrap_key, envelope, &recovery_aad(&bundle.account_id))?;
+    let account_key = unwrap_account_key(
+        &wrap_key,
+        envelope,
+        &recovery_aad(bundle),
+        &bundle.account_key_id,
+    )?;
     seal_account(
         bundle.account_id,
+        generation,
         account_key,
         new_password,
         kdf,
@@ -335,8 +423,12 @@ pub fn recover(
 
 /// Replaces the account key by a new random one.
 ///
-/// Meant for when the account key itself may have been exposed. The password,
-/// salt and KDF parameters are kept (`password` is checked against the bundle
+/// For an ordinary renewal of the key. **After a theft, or when the password may
+/// be known to somebody else, use [`change_password_and_rotate_key`] instead**:
+/// here the password stays, so it also opens every earlier bundle, to the old
+/// account key.
+///
+/// The password, salt and KDF parameters are kept (`password` is checked against the bundle
 /// and re-derives the wrap key). Returns the new bundle and account, and the
 /// **old** account key, so that the caller can re-wrap the vault items still
 /// encrypted under it.
@@ -351,8 +443,9 @@ pub fn recover(
 /// # Errors
 ///
 /// - [`CoreError::WrongPassword`] if `password` does not unlock `bundle`.
-/// - [`CoreError::Malformed`] if the bundle version is not `2`, or `acc` does
-///   not match `bundle` (other account, or a stale account key).
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is out of range or already [`MAX_GENERATION`], or `acc` does not belong to
+///   `bundle` (another account, or a stale account key).
 /// - [`CoreError::WeakKdfParams`] if the bundle's KDF parameters are outside
 ///   the accepted range.
 ///
@@ -364,89 +457,226 @@ pub fn rotate_account_key(
     bundle: &AccountBundle,
     password: &str,
 ) -> Result<(AccountBundle, UnlockedAccount, SecretKey32), CoreError> {
-    check_version(bundle)?;
     check_same_account(acc, bundle)?;
+    let generation = next_generation(bundle)?;
     let SubKeys { wrap_key, auth_key } = derive_keys(password, &bundle.salt, &bundle.kdf)?;
-    let old_key = unwrap_account_key(
-        &wrap_key,
-        &bundle.wrapped_account_key,
-        &account_aad(&bundle.account_id),
+    let old_key = open_password_wrap(&wrap_key, bundle)?;
+
+    let (new_bundle, new_acc) = seal_under(
+        SubKeys { wrap_key, auth_key },
+        AccountBundle {
+            generation,
+            recovery_wrapped_account_key: None,
+            ..bundle.clone()
+        },
+        SecretKey32::random(),
+    );
+    Ok((new_bundle, new_acc, old_key))
+}
+
+/// Replaces the master password **and** the account key in one step: what to do
+/// after a theft, or when the password has leaked.
+///
+/// Returns only the final bundle and account, and the **old** account key, to
+/// re-encrypt the items with (see
+/// [`reencrypt_item`](crate::vault::reencrypt_item)). No bundle with the new
+/// password and the old key, or the reverse, ever leaves this function, so none
+/// can be published by mistake and served back later (see the module
+/// documentation).
+///
+/// `password` is the current master password, `new_password` the next one; a new
+/// salt is drawn, so the device-list root changes and has to be rotated
+/// (`DeviceList::rotate_root`, with the roots that [`devlist_root`] gives for the
+/// old password and bundle and for the new ones). As with
+/// [`rotate_account_key`], the recovery key is **removed**: call
+/// [`add_recovery_key`] with what this returns to issue a new code.
+///
+/// What the old password and an old bundle open stays open: data that was
+/// already copied cannot be taken back.
+///
+/// `acc` must come from `bundle` (see the module documentation).
+///
+/// # Errors
+///
+/// - [`CoreError::WrongPassword`] if `password` does not unlock `bundle`.
+/// - [`CoreError::Malformed`] if the bundle version is not `2`, its generation
+///   is out of range or already [`MAX_GENERATION`], or `acc` does not belong to
+///   `bundle` (another account, or a stale account key).
+/// - [`CoreError::WeakKdfParams`] if `kdf`, or the bundle's own parameters, are
+///   outside the accepted range.
+///
+/// # Panics
+///
+/// Panics if the OS random number generator is unavailable.
+pub fn change_password_and_rotate_key(
+    acc: &UnlockedAccount,
+    bundle: &AccountBundle,
+    password: &str,
+    new_password: &str,
+    kdf: KdfParams,
+) -> Result<(AccountBundle, UnlockedAccount, SecretKey32), CoreError> {
+    check_same_account(acc, bundle)?;
+    let generation = next_generation(bundle)?;
+    kdf.validate()?;
+    let SubKeys { wrap_key, .. } = derive_keys(password, &bundle.salt, &bundle.kdf)?;
+    let old_key = open_password_wrap(&wrap_key, bundle)?;
+    let (new_bundle, new_acc) = seal_account(
+        bundle.account_id,
+        generation,
+        SecretKey32::random(),
+        new_password,
+        kdf,
+        None,
     )?;
-    if old_key != acc.account_key {
+    Ok((new_bundle, new_acc, old_key))
+}
+
+/// How a received bundle relates to the one a client knows (see
+/// [`compare_bundles`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BundleAge {
+    /// It comes before the known one: a rollback, or a server that is behind.
+    /// Do not use it.
+    Older,
+    /// It is the known one.
+    Same,
+    /// It says that it comes after the known one. Only [`unlock`] tells whether
+    /// that is authentic.
+    Newer,
+    /// Another bundle with the same generation: two devices changed the account
+    /// at the same time, or somebody altered the bundle. Do not pick one
+    /// silently: tell the user.
+    Fork,
+}
+
+/// Tells whether `received` is older than, the same as, or newer than `known`,
+/// the last bundle this client accepted.
+///
+/// Neither bundle is authenticated here. Adopt a [`BundleAge::Newer`] one only
+/// after [`unlock`] has opened it. Whoever knows the master password can make a
+/// bundle of any generation, so this detects a server that serves old data, not
+/// a thief of the password.
+///
+/// # Errors
+///
+/// [`CoreError::Malformed`] if the bundles are of different accounts, or one of
+/// them has another version than `2` or a generation out of range.
+pub fn compare_bundles(
+    known: &AccountBundle,
+    received: &AccountBundle,
+) -> Result<BundleAge, CoreError> {
+    check_bundle(known)?;
+    check_bundle(received)?;
+    if known.account_id != received.account_id {
         return Err(CoreError::Malformed(
-            "unlocked account is out of date for this bundle".into(),
+            "bundles belong to different accounts".into(),
         ));
     }
-
-    let new_key = SecretKey32::random();
-    let new_bundle = AccountBundle {
-        version: BUNDLE_VERSION,
-        account_id: bundle.account_id,
-        salt: bundle.salt,
-        kdf: bundle.kdf,
-        wrapped_account_key: seal(
-            &wrap_key,
-            new_key.expose(),
-            &account_aad(&bundle.account_id),
-        ),
-        recovery_wrapped_account_key: None,
-    };
-    let new_acc = UnlockedAccount {
-        account_id: bundle.account_id,
-        account_key: new_key,
-        auth_key,
-    };
-    Ok((new_bundle, new_acc, old_key))
+    Ok(match received.generation.cmp(&known.generation) {
+        Ordering::Less => BundleAge::Older,
+        Ordering::Greater => BundleAge::Newer,
+        Ordering::Equal if received == known => BundleAge::Same,
+        Ordering::Equal => BundleAge::Fork,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
 
-fn check_version(bundle: &AccountBundle) -> Result<(), CoreError> {
-    if bundle.version == BUNDLE_VERSION {
-        Ok(())
-    } else {
-        Err(CoreError::Malformed(
+/// The version and the generation of a bundle are ones this code handles.
+fn check_bundle(bundle: &AccountBundle) -> Result<(), CoreError> {
+    if bundle.version != BUNDLE_VERSION {
+        return Err(CoreError::Malformed(
             "unsupported account bundle version".into(),
-        ))
+        ));
     }
+    if !(1..=MAX_GENERATION).contains(&bundle.generation) {
+        return Err(CoreError::Malformed(
+            "account bundle generation is out of range".into(),
+        ));
+    }
+    Ok(())
 }
 
-fn check_same_account(acc: &UnlockedAccount, bundle: &AccountBundle) -> Result<(), CoreError> {
-    if acc.account_id == bundle.account_id {
-        Ok(())
-    } else {
-        Err(CoreError::Malformed(
-            "unlocked account does not belong to this bundle".into(),
-        ))
+/// The generation of the bundle that follows `bundle`.
+fn next_generation(bundle: &AccountBundle) -> Result<u64, CoreError> {
+    check_bundle(bundle)?;
+    if bundle.generation == MAX_GENERATION {
+        return Err(CoreError::Malformed(
+            "account bundle has reached its last generation".into(),
+        ));
     }
+    Ok(bundle.generation + 1)
+}
+
+/// `bundle` is valid, and `acc` holds the account key that it wraps.
+pub(crate) fn check_same_account(
+    acc: &UnlockedAccount,
+    bundle: &AccountBundle,
+) -> Result<(), CoreError> {
+    check_bundle(bundle)?;
+    if acc.account_id != bundle.account_id {
+        return Err(CoreError::Malformed(
+            "unlocked account does not belong to this bundle".into(),
+        ));
+    }
+    if account_key_id(&acc.account_key) != bundle.account_key_id {
+        return Err(CoreError::Malformed(
+            "unlocked account is out of date for this bundle".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The public identifier of an account key: the first 16 bytes of its HKDF
+/// output under a label of its own.
+fn account_key_id(key: &SecretKey32) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&hkdf32(key.expose(), KEY_ID_INFO).expose()[..16]);
+    id
 }
 
 /// Builds a bundle (fresh salt) wrapping `account_key` under `password`.
 fn seal_account(
     account_id: Uuid,
+    generation: u64,
     account_key: SecretKey32,
     password: &str,
     kdf: KdfParams,
     recovery_wrapped_account_key: Option<Vec<u8>>,
 ) -> Result<(AccountBundle, UnlockedAccount), CoreError> {
     let salt = random_salt();
-    let SubKeys { wrap_key, auth_key } = derive_keys(password, &salt, &kdf)?;
+    let keys = derive_keys(password, &salt, &kdf)?;
     let bundle = AccountBundle {
         version: BUNDLE_VERSION,
         account_id,
+        generation,
+        account_key_id: [0; 16],
         salt,
         kdf,
-        wrapped_account_key: seal(&wrap_key, account_key.expose(), &account_aad(&account_id)),
+        wrapped_account_key: Vec::new(),
         recovery_wrapped_account_key,
     };
+    Ok(seal_under(keys, bundle, account_key))
+}
+
+/// Puts `account_key` in `bundle`: sets its identifier and its password wrap,
+/// under the keys derived from the bundle's salt. The other fields have to be
+/// final: the wrap is bound to some of them.
+fn seal_under(
+    SubKeys { wrap_key, auth_key }: SubKeys,
+    mut bundle: AccountBundle,
+    account_key: SecretKey32,
+) -> (AccountBundle, UnlockedAccount) {
+    bundle.account_key_id = account_key_id(&account_key);
+    bundle.wrapped_account_key = seal(&wrap_key, account_key.expose(), &account_aad(&bundle));
     let acc = UnlockedAccount {
-        account_id,
+        account_id: bundle.account_id,
         account_key,
         auth_key,
     };
-    Ok((bundle, acc))
+    (bundle, acc)
 }
 
 /// Password to sub-keys; the intermediate master key is wiped on return.
@@ -456,11 +686,13 @@ fn derive_keys(password: &str, salt: &[u8; 32], kdf: &KdfParams) -> Result<SubKe
 }
 
 /// Opens a wrapped account key. An authentication failure means the key
-/// (password or recovery code) is wrong, so it is reported as such.
+/// (password or recovery code) is wrong, so it is reported as such. The key
+/// inside must be the one that `key_id` names.
 fn unwrap_account_key(
     wrap_key: &SecretKey32,
     envelope: &[u8],
     aad: &[u8],
+    key_id: &[u8; 16],
 ) -> Result<SecretKey32, CoreError> {
     let plaintext = open(wrap_key, envelope, aad).map_err(|err| match err {
         CoreError::Decrypt => CoreError::WrongPassword,
@@ -470,7 +702,26 @@ fn unwrap_account_key(
         .as_slice()
         .try_into()
         .map_err(|_| CoreError::Malformed("account key has the wrong length".into()))?;
-    Ok(duplicate_bytes(bytes))
+    let key = duplicate_bytes(bytes);
+    if account_key_id(&key) != *key_id {
+        return Err(CoreError::Malformed(
+            "account key does not match its identifier".into(),
+        ));
+    }
+    Ok(key)
+}
+
+/// Opens the password wrap of `bundle`.
+fn open_password_wrap(
+    wrap_key: &SecretKey32,
+    bundle: &AccountBundle,
+) -> Result<SecretKey32, CoreError> {
+    unwrap_account_key(
+        wrap_key,
+        &bundle.wrapped_account_key,
+        &account_aad(bundle),
+        &bundle.account_key_id,
+    )
 }
 
 /// Explicit copy of a key (`SecretKey32` is deliberately not `Clone`), written
@@ -485,12 +736,26 @@ fn duplicate_bytes(bytes: &[u8; 32]) -> SecretKey32 {
     key
 }
 
-fn account_aad(account_id: &Uuid) -> Vec<u8> {
-    [ACCOUNT_AAD, account_id.as_bytes()].concat()
+/// `b"sanctum/v2/account" || account_id || account_key_id || generation`.
+fn account_aad(bundle: &AccountBundle) -> Vec<u8> {
+    [
+        ACCOUNT_AAD,
+        bundle.account_id.as_bytes(),
+        &bundle.account_key_id,
+        &bundle.generation.to_be_bytes(),
+    ]
+    .concat()
 }
 
-fn recovery_aad(account_id: &Uuid) -> Vec<u8> {
-    [RECOVERY_AAD, account_id.as_bytes()].concat()
+/// `b"sanctum/v2/account-recovery" || account_id || account_key_id`. Not the
+/// generation: this wrap could not follow it (see the module documentation).
+fn recovery_aad(bundle: &AccountBundle) -> Vec<u8> {
+    [
+        RECOVERY_AAD,
+        bundle.account_id.as_bytes(),
+        &bundle.account_key_id,
+    ]
+    .concat()
 }
 
 fn random_salt() -> [u8; 32] {
@@ -642,19 +907,30 @@ mod tests {
         // `recover` opens a wrap made under that key.
         let account_key = SecretKey32::from_bytes([9; 32]);
         let (mut bundle, account) = create_account("pw", KdfParams::MIN).unwrap();
-        bundle.recovery_wrapped_account_key = Some(seal(
-            &wrap_key,
-            account_key.expose(),
-            &recovery_aad(&bundle.account_id),
-        ));
+        let mut other = bundle.clone();
+        other.account_key_id = account_key_id(&account_key);
+        other.recovery_wrapped_account_key =
+            Some(seal(&wrap_key, account_key.expose(), &recovery_aad(&other)));
         let code = encode_recovery_code(&code_bytes);
-        let (_, recovered) = recover(&code, &bundle, "new", KdfParams::MIN).unwrap();
+        let (_, recovered) = recover(&code, &other, "new", KdfParams::MIN).unwrap();
         assert!(*recovered.account_key() == account_key);
 
         // And `add_recovery_key` uses the same derivation, with the bytes of its own code.
-        let code = add_recovery_key(&account, &mut bundle);
+        let code = add_recovery_key(&account, &mut bundle, "pw").unwrap();
         let (_, recovered) = recover(&code, &bundle, "new", KdfParams::MIN).unwrap();
         assert!(recovered.account_key() == account.account_key());
+    }
+
+    #[test]
+    fn account_key_id_known_answer() {
+        // The first 16 bytes of HKDF-SHA-512(ikm = 00 01 .. 1f, no salt, info =
+        // "sanctum/v2/account-key-id"), computed with Python's hmac and hashlib.
+        let key = SecretKey32::from_bytes(core::array::from_fn(|i| i as u8));
+        let id: String = account_key_id(&key)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(id, "e3d0b0b45a165a1a48a3f1526baf7730");
     }
 
     #[test]

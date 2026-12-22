@@ -963,11 +963,11 @@ impl DeviceList {
     /// signed operation to share with the other devices.
     ///
     /// A revoked device keeps the keys it has, so after revoking a stolen
-    /// device the user also changes the master password
-    /// ([`account::change_password`](crate::account::change_password)) and
-    /// calls [`rotate_root`](Self::rotate_root) with the old and the new root,
-    /// and rotates the account key
-    /// ([`account::rotate_account_key`](crate::account::rotate_account_key)).
+    /// device the user also changes the master password and the account key, in
+    /// one step
+    /// ([`account::change_password_and_rotate_key`](crate::account::change_password_and_rotate_key)),
+    /// and calls [`rotate_root`](Self::rotate_root) with the old and the new
+    /// root.
     ///
     /// # Errors
     ///

@@ -52,7 +52,9 @@
 //! Messages never quote the input.
 
 use js_sys::{JsString, Number, Uint8Array};
-use sanctum_core::account::{create_account, unlock, AccountBundle, UnlockedAccount};
+use sanctum_core::account::{
+    compare_bundles, create_account, unlock, AccountBundle, BundleAge, UnlockedAccount,
+};
 use sanctum_core::generator::{self, PassphraseOptions, PasswordOptions};
 use sanctum_core::import::{self, ImportFormat, ImportResult, MAX_INPUT_BYTES};
 use sanctum_core::kdf::KdfParams;
@@ -220,6 +222,29 @@ impl Vault {
             .as_deref()
             .ok_or_else(|| error("Locked", "the vault is locked"))
     }
+}
+
+/// Whether the bundle `received_json` is `"older"` than, the `"same"` as or
+/// `"newer"` than `known_json`, the last one this client accepted, or a
+/// `"fork"`: another bundle of the same generation. Refuse an older one, ask the
+/// user about a fork, and adopt a newer one only once `Vault.unlock` has opened
+/// it: nothing is authenticated here.
+#[wasm_bindgen(js_name = compareBundles)]
+pub fn compare_account_bundles(
+    known_json: &JsString,
+    received_json: &JsString,
+) -> Result<String, JsValue> {
+    let known: AccountBundle = parse_json(known_json, MAX_SMALL_JSON, "known account bundle")?;
+    let received: AccountBundle =
+        parse_json(received_json, MAX_SMALL_JSON, "received account bundle")?;
+    let age = compare_bundles(&known, &received).map_err(core_error)?;
+    Ok(match age {
+        BundleAge::Older => "older",
+        BundleAge::Same => "same",
+        BundleAge::Newer => "newer",
+        BundleAge::Fork => "fork",
+    }
+    .to_owned())
 }
 
 // ---------------------------------------------------------------------------

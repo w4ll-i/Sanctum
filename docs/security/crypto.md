@@ -54,10 +54,8 @@ The core has no password policy.
 `crates/core` has `#![forbid(unsafe_code)]`, opens no network connection or
 file, and reads no clock. Times are passed in by the caller. Public functions
 return `CoreError` on bad input instead of panicking. The documented
-exceptions are failures of the operating-system random generator, limits that no
-realistic input reaches and, in debug builds only, an assertion in
-`add_recovery_key` that the unlocked account and the bundle have the same
-`account_id` (a programming error, which a release build does not detect).
+exceptions are failures of the operating-system random generator and limits that
+no realistic input reaches.
 
 Tests: `tests/vault.rs::forged_tombstone_without_key_fails_verify`,
 `tests/devices.rs::stolen_device_cannot_add_or_revoke`,
@@ -78,6 +76,7 @@ flowchart TD
     ACC -->|seals| IK[item key, one per item version]
     IK -->|seals| BLOB[item blob]
     ACC -->|HKDF tombstone| TK[tombstone key]
+    ACC -->|HKDF account-key-id| KID[account key id, public]
     TK -->|seals| TOMB[tombstone]
     RS --> ROOT[root identity: signs device operations]
     DS[device seed, random per device] --> DK[X25519, ML-KEM-768, Ed25519, ML-DSA-65]
@@ -99,9 +98,42 @@ flowchart TD
 | Pairing session key | hybrid key exchange | SAS and Welcome | memory, one pairing |
 
 The **account bundle** is the stored, non-secret record: version (2),
-`account_id`, salt, KDF parameters, the wrapped account key and, optionally,
-the recovery wrap. It is not signed. The two wraps are bound to `account_id`,
-but the bundle as a whole can be replaced by an older one.
+`account_id`, `generation`, `account_key_id`, salt, KDF parameters, the wrapped
+account key and, optionally, the recovery wrap. It is not signed. What is
+authenticated, and by which wrap:
+
+| Field | Password wrap | Recovery wrap |
+|---|---|---|
+| `account_id`, `account_key_id` | yes | yes |
+| `generation` | yes | **no** |
+| salt, KDF parameters | yes: another value derives another key | no |
+| the recovery wrap itself, or its absence | no | - |
+
+**`account_key_id`** is the first 16 bytes of HKDF(account key,
+`sanctum/v2/account-key-id`). It is public. Opening either wrap checks that the
+key inside has this identifier. Every operation on an unlocked account and a
+bundle refuses the pair (`Malformed`) when the key in memory is not the one the
+bundle names, so a device that missed a rotation cannot seal the old key again.
+
+**`generation`** starts at 1. Every operation that makes a new bundle raises it
+by one: `change_password`, `rotate_account_key`,
+`change_password_and_rotate_key`, `add_recovery_key` and `recover`. Its greatest
+value is 2^53 - 1, which a JavaScript number holds exactly. A value outside 1 to
+2^53 - 1 is `Malformed`, and so is an operation on a bundle that is at the
+maximum. `add_recovery_key` asks for the current password for this reason: a new
+generation means that the password wrap has to be sealed again.
+
+**Rollback.** A client that keeps the last bundle it accepted compares each
+received one with it (`compare_bundles`): older, same, newer, or a **fork**,
+which is a different bundle of the same generation. It should refuse an older
+bundle, ask the user about a fork, and adopt a newer one only after unlocking
+it. A fork is not always an attack: two devices that change the account at the
+same time make one. **A browser without saved state cannot detect a rollback.**
+Whoever knows the master password can make a bundle of any generation.
+
+`change_password` does not take the current password, so it believes the
+`account_key_id` and `generation` of the bundle it is given. A bundle that was
+just received must be unlocked first.
 
 The `auth_key` is only returned by the account functions, after the account
 key has been unwrapped or created. That is an API convention: `derive_master_key`
@@ -111,15 +143,41 @@ The three sub-keys are independent HKDF outputs. A server that learns the
 auth key cannot compute the wrap key from it, but it can use it to test
 password guesses offline.
 
-Changing the password keeps the account key, draws a new salt, and keeps the
-recovery wrap. Rotating the account key keeps the password and salt, and
-removes the recovery wrap.
+| Operation | Password | Salt | Account key | Recovery wrap |
+|---|---|---|---|---|
+| `change_password` | new | new | kept | kept |
+| `rotate_account_key` | kept | kept | new | removed |
+| `change_password_and_rotate_key` | new | new | new | removed |
+| `add_recovery_key` | kept | kept | kept | new |
+| `recover` | new | new | kept | kept |
+
+### After a theft
+
+Use `change_password_and_rotate_key`. It returns only the final bundle.
+**Never replace it by `change_password` and `rotate_account_key` one after the
+other, and never publish an intermediate bundle**: that bundle opens with the
+new password to the old account key, or with the old password to the new one.
+Whoever keeps a copy of it can serve it later.
+
+After `rotate_account_key` alone, the current password still opens the bundles
+from before the rotation, to the old account key. A server that kept one can
+serve it to a client without saved state, which then works under the old key.
 
 Tests: `src/kdf.rs::subkeys_use_the_documented_info_labels`,
 `src/kdf.rs::full_derivation_chain_known_answer`,
 `tests/account.rs::create_then_unlock`,
 `tests/account.rs::wrapped_key_uses_documented_aad`,
+`tests/account.rs::recovery_wrap_uses_documented_aad`,
 `tests/account.rs::bundle_bound_to_account_id`,
+`src/account.rs::account_key_id_known_answer`,
+`tests/account.rs::a_changed_account_key_id_is_not_authentic`,
+`tests/account.rs::a_stale_account_key_is_never_sealed_again`,
+`tests/account.rs::every_operation_raises_the_generation_by_one`,
+`tests/account.rs::a_changed_generation_is_not_authentic`,
+`tests/account.rs::a_generation_out_of_range_is_malformed_everywhere`,
+`tests/account.rs::the_last_generation_unlocks_but_cannot_be_followed`,
+`tests/account.rs::compare_bundles_tells_older_same_newer_and_fork`,
+`tests/account.rs::change_password_and_rotate_key_changes_both_at_once`,
 `tests/account.rs::change_password_keeps_account_key_and_old_password_fails`,
 `tests/account.rs::rotate_clears_recovery_key`,
 `tests/account.rs::devlist_root_follows_the_documented_derivation`.
@@ -193,6 +251,7 @@ signature group).
 | `sanctum/v2/devlist-root` | master key | the label |
 | `sanctum/v2/recovery` | 32 recovery code bytes | the label |
 | `sanctum/v2/tombstone` | account key | the label |
+| `sanctum/v2/account-key-id` | account key | the label; the first 16 bytes are used, and public |
 | `sanctum/v2/dev/x25519` | device (or root) seed | the label |
 | `sanctum/v2/dev/mlkem-d` | device (or root) seed | the label |
 | `sanctum/v2/dev/mlkem-z` | device (or root) seed | the label |
@@ -209,8 +268,8 @@ the two header bytes come first.
 
 | Label | Used for | `aad` |
 |---|---|---|
-| `sanctum/v2/account` | password wrap of the account key | `label \|\| account_id` |
-| `sanctum/v2/account-recovery` | recovery wrap of the account key | `label \|\| account_id` |
+| `sanctum/v2/account` | password wrap of the account key | `label \|\| account_id (16) \|\| account_key_id (16) \|\| generation (u64 BE)` (58 bytes) |
+| `sanctum/v2/account-recovery` | recovery wrap of the account key | `label \|\| account_id (16) \|\| account_key_id (16)` (59 bytes) |
 | `sanctum/v2/itemkey` | wrapped item key | `label \|\| item_id` (34 bytes) |
 | `sanctum/v2/item` | item blob and tombstone | `label \|\| item_id \|\| hlc (28) \|\| prev \|\| merged \|\| deleted` |
 
@@ -523,8 +582,8 @@ outside the merge keep its later edits out:
 - the server, which must refuse the revoked device.
 
 The core enforces neither: the application and the server have to. After a
-theft: revoke, change the password, rotate the root, rotate the account key, and
-re-encrypt the items.
+theft: revoke, call `change_password_and_rotate_key`, rotate the root with the
+roots of the old and the new password, and re-encrypt the items.
 
 Tests: `tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
 `tests/devices.rs::hlc_decides_nothing_about_authority`,
@@ -631,7 +690,8 @@ Tests: `tests/pairing.rs::full_pairing_happy_path`,
 
 ## Recovery
 
-`add_recovery_key` draws 32 random bytes and returns them once, as 52 Crockford
+`add_recovery_key` takes the current master password, draws 32 random bytes and
+returns them once, as 52 Crockford
 base32 characters in 13 groups of 4. The account key is sealed a second time
 under HKDF(code bytes, `sanctum/v2/recovery`). The code has 256 bits of
 entropy, so no Argon2id is applied to it.
@@ -641,9 +701,16 @@ recovery code, and draws a new salt. Because the salt changes, the device-list
 root changes, and no old root can sign the hand-over: **the device list is not
 carried over**. Start a new one and pair the devices again.
 
+**The generation is not authenticated during a recovery.** The recovery wrap can
+only be sealed with the recovery code, which nobody keeps, so it cannot follow
+the generation. Whoever stores the bundle can choose the number that `recover`
+reads, and so the generation of the recovered bundle (one more). `account_id` and
+`account_key_id` are authenticated.
+
 Calling `add_recovery_key` again replaces the code in the bundle. An older
 bundle still opens with the older code. `change_password` keeps the code valid.
-`rotate_account_key` removes it; issue a new one.
+`rotate_account_key` and `change_password_and_rotate_key` remove it; issue a new
+one.
 
 Whoever has the code and the bundle has the account key.
 
@@ -652,6 +719,8 @@ Tests: `src/account.rs::code_known_answers`,
 `src/account.rs::recovery_wrap_key_known_answer`,
 `tests/account.rs::recover_sets_new_password`,
 `tests/account.rs::recovery_wrap_is_bound_to_account_id`,
+`tests/account.rs::recovery_reads_an_unauthenticated_generation`,
+`tests/account.rs::add_recovery_key_needs_the_password`,
 `tests/account.rs::change_password_keeps_recovery_key_valid`,
 `tests/account.rs::rotate_clears_recovery_key`,
 `tests/devices.rs::recovery_starts_a_new_device_list`.
@@ -724,8 +793,8 @@ Tests: `tests/generator.rs::hibp_prefix_of_password_is_5baa6`,
 
 ## WASM bindings and their limits
 
-The bindings export: create and unlock an account, read the bundle, encrypt and
-decrypt an item, lock, password and passphrase generation and scoring, the two
+The bindings export: create and unlock an account, read the bundle, compare two
+bundles, encrypt and decrypt an item, lock, password and passphrase generation and scoring, the two
 HIBP functions, the imports, and reading a pairing link.
 
 They do **not** export password change, recovery, account key rotation,
@@ -770,13 +839,16 @@ Tests: `tests/vectors.rs::committed_vectors_are_up_to_date`.
 - **A relay can withhold** updates, including revocations, and can serve old
   data. A device that has not received a revocation still trusts the revoked
   device. A new device cannot tell that history is missing.
-- **A rolled-back bundle** brings back an earlier password or recovery code,
-  because the bundle is not signed.
+- **A rolled-back bundle** brings back an earlier password, recovery code or
+  account key. Only a client that remembers a later generation notices. The
+  recovery wrap can also be removed, or replaced by an earlier one of the same
+  account key, without changing the generation.
 - **A compromised unlocked device exposes the vault.** It can read everything,
   and can write records that others accept.
 - **Old password plus old bundle** still opens the account key of that time.
-  Changing the password does not change the account key. Rotate the account
-  key to protect data written afterwards. Data already copied stays exposed.
+  Changing the password does not change the account key. After a theft, change
+  both with `change_password_and_rotate_key` to protect data written afterwards.
+  Data already copied stays exposed.
 - **History is sealed under the old key after a rotation.** The core rewrites
   only the versions the caller passes to `reencrypt_item`. The caller has to
   decide whether to drop or re-encrypt the history.
