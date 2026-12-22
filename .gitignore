@@ -9,3 +9,4 @@ nginx/certs/
 # Rust / WASM
 /target
 crates/wasm/pkg/
+crates/wasm/pkg-default/

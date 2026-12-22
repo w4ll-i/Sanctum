@@ -20,32 +20,63 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # Known-answer tests need the `test-vectors` feature (deterministic nonces).
       - name: Clippy (all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
       - name: Test (all features)
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --locked --all-features
 
       - name: Slow tests (release)
-        run: cargo test --workspace --release -- --ignored
+        run: cargo test --workspace --locked --release -- --ignored
 
-  # The WASM job (wasm32-unknown-unknown build + wasm-pack tests) is added
-  # together with crates/wasm in Task 13.
+  wasm:
+    name: wasm (build and parity)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --version 0.15.2 --locked
+
+      - name: Build (test vectors)
+        run: wasm-pack build crates/wasm --target nodejs --features test-vectors --locked
+
+      - name: Native/WASM parity
+        run: node crates/wasm/tests/parity.mjs
+
+      - name: Build (default features)
+        run: wasm-pack build crates/wasm --target nodejs --out-dir pkg-default --locked
+
+      - name: No test-only export in the default build
+        run: node crates/wasm/tests/check-exports.mjs
