@@ -148,7 +148,8 @@ fn is_true(value: &str) -> bool {
 
 /// Refuses rows with too many columns, before the parser stores them, and a
 /// quoted field still open at the end of the file, which it would accept.
-/// With `header_only`, stops at the end of the first row.
+/// With `header_only`, stops at the end of the first row; blank lines before it
+/// are skipped, as the csv crate skips them.
 fn check_structure(data: &[u8], backslash: bool, header_only: bool) -> Result<(), CoreError> {
     #[derive(Clone, Copy)]
     enum State {
@@ -160,7 +161,9 @@ fn check_structure(data: &[u8], backslash: bool, header_only: bool) -> Result<()
     }
     let mut state = State::FieldStart;
     let mut columns = 1;
+    let mut in_record = false;
     for &byte in data {
+        in_record |= !matches!(byte, b'\r' | b'\n');
         state = match (state, byte) {
             (State::FieldStart, b'"') => State::Quoted,
             (State::Quoted, b'\\') if backslash => State::Escaped,
@@ -175,7 +178,7 @@ fn check_structure(data: &[u8], backslash: bool, header_only: bool) -> Result<()
                 State::FieldStart
             }
             (_, b'\r' | b'\n') => {
-                if header_only {
+                if header_only && in_record {
                     return Ok(());
                 }
                 columns = 1;
@@ -208,7 +211,12 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
             "UTF-16 is not supported: save the file as UTF-8",
         ));
     }
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    // All of them: the csv crate would strip another one itself, and then see
+    // different rows than `check_structure` did.
+    let mut data = data;
+    while let Some(rest) = data.strip_prefix(b"\xef\xbb\xbf") {
+        data = rest;
+    }
     // The header row alone first, to know the dialect of the rest.
     check_structure(data, false, true)?;
     let names = header_names(data)?;
@@ -218,6 +226,9 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
     let keepass_xc =
         keepass && has(&["group", "title", "totp", "icon", "last modified", "created"]);
     check_structure(data, keepass_1, false)?;
+    // KeePassXC before icons and times had this header exactly.
+    let old_header = ["group", "title", "username", "password", "url", "notes"];
+    let keepass_xc_old = keepass && names.len() == old_header.len() && has(&old_header);
 
     let mut builder = csv::ReaderBuilder::new();
     builder.flexible(true);
@@ -258,11 +269,11 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
         .filter(|&i| !used.contains(&Some(i)) && !layout.ignored.contains(&names[i].as_str()))
         .collect();
     let lost = |index: usize| format!("column {:?} not imported", shorten(&names[index]));
-    for &index in &extras {
-        if !layout.url.contains(&names[index].as_str()) {
-            vault.tally(lost(index), 0);
-        }
-    }
+
+    // Without the longer header, a first segment is only the root group if
+    // every path starts with it.
+    let strip_root =
+        keepass_xc || (keepass_xc_old && folder.is_some_and(|i| shares_first_segment(data, i)));
 
     // Row numbers count records, the header being row 1.
     for (row, record) in (2usize..).zip(reader.records()) {
@@ -392,7 +403,7 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
 
         // KeePassXC starts every path with the database's root group.
         let path = match get(folder) {
-            path if keepass_xc => path.split_once('/').map_or("", |(_, rest)| rest),
+            path if strip_root => path.split_once('/').map_or("", |(_, rest)| rest),
             path => path,
         };
         let mut item = NewItem::new(item_kind, name);
@@ -403,6 +414,23 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
         vault.add(item)?;
     }
     Ok(())
+}
+
+/// Whether every non-empty path in `column` starts with the same segment.
+fn shares_first_segment(data: &[u8], column: usize) -> bool {
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(data);
+    let mut first: Option<String> = None;
+    for record in reader.records().filter_map(Result::ok) {
+        let path = record.get(column).unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        let segment = path.split('/').next().unwrap_or("");
+        if first.get_or_insert_with(|| segment.to_owned()) != segment {
+            return false;
+        }
+    }
+    true
 }
 
 /// One URL per line. With `commas`, a comma also separates URLs, but only when
@@ -466,4 +494,27 @@ fn parse_fields(cell: &str) -> Result<(Vec<CustomField>, usize), CoreError> {
     }
     let count = fields.len();
     Ok((fields, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_cap_applies_after_blank_lines() {
+        let wide = "x,".repeat(MAX_COLUMNS);
+        for lead in ["", "\n", "\r\n", "\n\r\n\r\n\n", "\r"] {
+            let data = format!("{lead}{wide}x\n");
+            assert!(
+                matches!(
+                    check_structure(data.as_bytes(), false, true),
+                    Err(CoreError::Malformed(_))
+                ),
+                "{lead:?}"
+            );
+        }
+        // Only the first record is looked at.
+        let data = format!("\n\na,b\n{wide}x\n");
+        assert!(check_structure(data.as_bytes(), false, true).is_ok());
+    }
 }

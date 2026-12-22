@@ -1116,3 +1116,215 @@ proptest! {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cap bypasses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_wide_header_after_blank_lines_or_boms_is_rejected() {
+    let wide = ",x".repeat(256);
+    for lead in [
+        "\n",
+        "\r\n",
+        "\n\n\r\n\n",
+        "\u{feff}\n",
+        "\u{feff}\u{feff}\r\n",
+    ] {
+        let data = format!("{lead}name{wide}\n");
+        let outcome = import(ImportFormat::ChromeCsv, data.as_bytes(), NOW);
+        assert!(matches!(outcome, Err(CoreError::Malformed(_))), "{lead:?}");
+    }
+    let result = run_str(
+        ImportFormat::ChromeCsv,
+        "\u{feff}\r\n\nname,password\nA,p\n",
+    );
+    assert_eq!(login(find(&result, "A")).password, "p");
+}
+
+fn assert_malformed(format: ImportFormat, data: &[u8]) {
+    let outcome = import(format, data, NOW);
+    assert!(
+        matches!(outcome, Err(CoreError::Malformed(_))),
+        "{:?}",
+        outcome.map(|r| (r.items.len(), r.warnings))
+    );
+}
+
+#[test]
+fn repeated_keepass_elements_are_capped() {
+    for element in ["Tags", "OverrideURL"] {
+        let many = format!("<{element}>v</{element}>").repeat(257);
+        assert_malformed(
+            ImportFormat::KeePassXml,
+            &keepass(&format!("<Entry>{many}</Entry>")),
+        );
+    }
+    let tags = "<Tags>v</Tags>".repeat(257);
+    assert_malformed(
+        ImportFormat::KeePassXml,
+        &keepass(&format!("<Group>{tags}</Group>")),
+    );
+    // The import-wide total counts them too.
+    let group = format!("<Group>{}</Group>", "<Tags>v</Tags>".repeat(256));
+    assert_malformed(ImportFormat::KeePassXml, &keepass(&group.repeat(2_000)));
+
+    // Below the caps, every occurrence is kept.
+    let result = run(
+        ImportFormat::KeePassXml,
+        &keepass("<Entry><Tags>a</Tags><Tags>b</Tags></Entry>"),
+    );
+    assert_eq!(
+        fields(&result.items[0]),
+        [("Tags", "a", false), ("Tags", "b", false)]
+    );
+}
+
+/// The fixture's key material with these plaintexts, sealed with its own key.
+fn v1_export_with_items(plaintexts: &[String]) -> Vec<u8> {
+    use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
+    use argon2::{Algorithm, Argon2, Params, Version};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut export: Value = serde_json::from_slice(V1_EXPORT).unwrap();
+    let kdf = &export["kdfParams"];
+    let number = |name: &str| u32::try_from(kdf[name].as_u64().unwrap()).unwrap();
+    let salt_hex = kdf["salt"].as_str().unwrap();
+    let salt: Vec<u8> = (0..salt_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&salt_hex[i..i + 2], 16).unwrap())
+        .collect();
+    let params = Params::new(
+        number("memory"),
+        number("iterations"),
+        number("parallelism"),
+        Some(32),
+    )
+    .unwrap();
+    let mut master = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(V1_PASSWORD.as_bytes(), &salt, &mut master)
+        .unwrap();
+    let mut vault_key = [0u8; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(b"sanctum-v1-vault-key"), &master)
+        .expand(b"vault", &mut vault_key)
+        .unwrap();
+
+    let protected = STANDARD
+        .decode(export["protectedSymmetricKey"].as_str().unwrap())
+        .unwrap();
+    let (iv, rest) = protected.split_at(12);
+    let mut key = rest.to_vec();
+    Aes256Gcm::new(&vault_key.into())
+        .decrypt_in_place(&<[u8; 12]>::try_from(iv).unwrap().into(), &[], &mut key)
+        .unwrap();
+    let cipher = Aes256Gcm::new(&<[u8; 32]>::try_from(&key[..]).unwrap().into());
+
+    let rows: Vec<Value> = plaintexts
+        .iter()
+        .map(|plaintext| {
+            // A fixed IV is fine for a throwaway test vector.
+            let iv = [7u8; 12];
+            let mut sealed = plaintext.as_bytes().to_vec();
+            cipher
+                .encrypt_in_place(&iv.into(), &[], &mut sealed)
+                .unwrap();
+            let blob = [&iv[..], &sealed].concat();
+            json!({ "type": "note", "encrypted_data": STANDARD.encode(blob) })
+        })
+        .collect();
+    export["items"] = Value::Array(rows);
+    export.to_string().into_bytes()
+}
+
+#[test]
+fn unknown_names_are_capped_across_v1_items() {
+    // Each row is its own JSON document with its own unknown names.
+    let export = v1_export_with_items(
+        &(0..3)
+            .map(|item| {
+                let keys: Vec<String> = (0..60).map(|k| format!("\"u{item}_{k}\":1")).collect();
+                format!("{{\"type\":\"note\",\"name\":\"n\",{}}}", keys.join(","))
+            })
+            .collect::<Vec<_>>(),
+    );
+    let result = import_sanctum_v1(&export, V1_PASSWORD, NOW).unwrap();
+    let unknown = result
+        .warnings
+        .iter()
+        .filter(|w| w.contains("unknown field"))
+        .count();
+    assert_eq!(unknown, 101, "{:?}", result.warnings);
+    assert_warns(&result, "(others)", 80);
+}
+
+fn keepass_versions(passwords: &[String]) -> Vec<u8> {
+    let version =
+        |password: &str| format!("<String><Key>Password</Key><Value>{password}</Value></String>");
+    let history: String = passwords
+        .iter()
+        .map(|p| format!("<Entry>{}</Entry>", version(p)))
+        .collect();
+    keepass(&format!(
+        "<Entry>{}<History>{history}</History></Entry>",
+        version("current")
+    ))
+}
+
+#[test]
+fn unchanged_versions_do_not_count_towards_the_history_cap() {
+    let mut passwords = vec!["same".to_owned(); 300];
+    passwords.push("other".to_owned());
+    let result = run(ImportFormat::KeePassXml, &keepass_versions(&passwords));
+    let kept: Vec<&str> = history(&result.items[0]).iter().map(|h| h.0).collect();
+    assert_eq!(kept, ["same", "other"]);
+    assert!(result.warnings.iter().all(|w| !w.contains("left out")));
+}
+
+#[test]
+fn a_long_history_keeps_the_most_recent_passwords() {
+    let passwords: Vec<String> = (0..300).map(|i| format!("old{i:03}")).collect();
+    let result = run(ImportFormat::KeePassXml, &keepass_versions(&passwords));
+    let kept = history(&result.items[0]);
+    assert_eq!(kept.len(), 256);
+    assert_eq!((kept[0].0, kept[255].0), ("old044", "old299"));
+    assert_warns(&result, "left out", 44);
+    assert_warns(&result, "without a readable date", 256);
+    assert_no_secret(&result, &["old0"]);
+}
+
+#[test]
+fn keepass_expiry_dates_are_reported() {
+    let entry = |expires: &str| {
+        format!(
+            "<Entry><Times><Expires>{expires}</Expires></Times>\
+             <String><Key>Title</Key><Value>e</Value></String>\
+             <History><Entry><Times><Expires>True</Expires></Times></Entry></History></Entry>"
+        )
+    };
+    let data = keepass(&[entry("True"), entry("False"), entry("true")].concat());
+    assert_warns(&run(ImportFormat::KeePassXml, &data), "expiry", 2);
+}
+
+#[test]
+fn an_empty_unknown_column_is_not_reported() {
+    let result = run_str(ImportFormat::ChromeCsv, "name,password,shoe size\nA,p,\n");
+    assert_eq!(result.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn old_keepassxc_header_strips_a_shared_root_only() {
+    let header = "Group,Title,Username,Password,URL,Notes\n";
+    let paths = |rows: &str| {
+        let result = run_str(ImportFormat::KeePassCsv, &format!("{header}{rows}"));
+        ["a", "b", "c"].map(|name| folder_path(&result, find(&result, name)))
+    };
+    assert_eq!(
+        paths("Root,a,,p,,\nRoot/Web,b,,p,,\n,c,,p,,\n"),
+        ["", "Web", ""]
+    );
+    assert_eq!(
+        paths("Mail,a,,p,,\nWeb/Sub,b,,p,,\n,c,,p,,\n"),
+        ["Mail", "Web/Sub", ""]
+    );
+}

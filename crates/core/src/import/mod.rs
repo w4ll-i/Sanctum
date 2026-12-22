@@ -10,7 +10,7 @@
 //! name row or item numbers, column or field names and counts, never values.
 //!
 //! Not imported, without a warning: creation and modification times, internal
-//! ids, icons, colours, KeePass plugin data and expiry dates, and Firefox's
+//! ids, icons, colours, KeePass plugin data, and Firefox's
 //! `formActionOrigin`. Line endings in notes become `\n`.
 //!
 //! Not confirmed against upstream sources, so check an import from these: the
@@ -46,6 +46,8 @@ const MAX_NESTED_TOTAL: usize = 500_000;
 const MAX_DEPTH: usize = 64;
 /// Warnings kept; the rest is only counted.
 const MAX_WARNINGS: usize = 100;
+/// The unknown fields whose names are not kept.
+const OTHERS: &str = "(others)";
 /// Longest column or field name repeated in a warning, in characters.
 const MAX_NAME_IN_WARNING: usize = 64;
 
@@ -195,6 +197,10 @@ struct Builder {
     suppressed: usize,
     /// Counted warnings: what happened, and how many times.
     tallies: BTreeMap<String, usize>,
+    /// Unknown field names and how often each was seen, for the whole import.
+    unknown: BTreeMap<String, usize>,
+    /// Unknown fields beyond the names kept.
+    unknown_others: usize,
     /// URLs, custom fields and old passwords so far.
     nested: [usize; 3],
 }
@@ -208,6 +214,8 @@ impl Builder {
             warnings: Vec::new(),
             suppressed: 0,
             tallies: BTreeMap::new(),
+            unknown: BTreeMap::new(),
+            unknown_others: 0,
             nested: [0; 3],
         }
     }
@@ -284,6 +292,29 @@ impl Builder {
         *self.tallies.entry(what.into()).or_default() += count;
     }
 
+    /// Counts an unknown field, keeping at most [`MAX_WARNINGS`] names.
+    fn unknown_field(&mut self, name: String, count: usize) {
+        if name != OTHERS && (self.unknown.len() < MAX_WARNINGS || self.unknown.contains_key(&name))
+        {
+            *self.unknown.entry(name).or_default() += count;
+        } else {
+            self.unknown_others += count;
+        }
+    }
+
+    /// Adds a field to a folder already in the list; [`Builder::add`] checks
+    /// the fields of items that are not.
+    fn add_folder_field(&mut self, index: usize, field: CustomField) -> Result<(), CoreError> {
+        self.nested[1] += 1;
+        if self.nested[1] > MAX_NESTED_TOTAL {
+            return Err(too_large_item());
+        }
+        match self.items.get_mut(index) {
+            Some(item) => push_capped(&mut item.custom_fields, field),
+            None => Ok(()),
+        }
+    }
+
     fn finish(mut self) -> ImportResult {
         if self.items.is_empty() {
             self.warn("no items found");
@@ -292,6 +323,12 @@ impl Builder {
             let more = self.suppressed;
             self.warnings
                 .push(format!("{more} more warnings not shown"));
+        }
+        if self.unknown_others > 0 {
+            self.unknown.insert(OTHERS.into(), self.unknown_others);
+        }
+        for (name, count) in std::mem::take(&mut self.unknown) {
+            self.tally(format!("unknown field {name:?} ignored"), count);
         }
         // Counted warnings are few (bounded names) and never suppressed.
         for (what, count) in std::mem::take(&mut self.tallies) {
@@ -302,6 +339,15 @@ impl Builder {
             warnings: self.warnings,
         }
     }
+}
+
+/// The only way to grow a list that an item holds: at most [`MAX_PER_ITEM`].
+fn push_capped<T>(list: &mut Vec<T>, element: T) -> Result<(), CoreError> {
+    if list.len() >= MAX_PER_ITEM {
+        return Err(too_large_item());
+    }
+    list.push(element);
+    Ok(())
 }
 
 fn shorten(name: &str) -> String {

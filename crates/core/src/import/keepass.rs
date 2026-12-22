@@ -9,6 +9,8 @@
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
+use std::collections::VecDeque;
+
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -16,7 +18,7 @@ use crate::vault::{CustomField, ItemKind, LoginData, PasswordHistoryEntry};
 use crate::CoreError;
 
 use super::{
-    import_error, item_name, old_password, parse_time, too_large_item, Builder, NewItem, MAX_DEPTH,
+    import_error, item_name, old_password, parse_time, push_capped, Builder, NewItem, MAX_DEPTH,
     MAX_PER_ITEM,
 };
 
@@ -40,6 +42,7 @@ enum Tag {
     OverrideUrl,
     Times,
     Modified,
+    Expires,
     History,
     OldEntry,
     AutoType,
@@ -66,6 +69,7 @@ impl Tag {
             (Some(Tag::Entry), "OverrideURL") => Tag::OverrideUrl,
             (Some(Tag::Entry | Tag::OldEntry), "Times") => Tag::Times,
             (Some(Tag::Times), "LastModificationTime") => Tag::Modified,
+            (Some(Tag::Times), "Expires") => Tag::Expires,
             (Some(Tag::Entry), "History") => Tag::History,
             (Some(Tag::History), "Entry") => Tag::OldEntry,
             (Some(Tag::Entry), "AutoType") => Tag::AutoType,
@@ -89,6 +93,7 @@ impl Tag {
                 | Tag::Tags
                 | Tag::OverrideUrl
                 | Tag::Modified
+                | Tag::Expires
                 | Tag::DefaultSequence
                 | Tag::Key
                 | Tag::Value
@@ -116,12 +121,43 @@ struct Entry {
     has_attachment: bool,
     has_auto_type: bool,
     modified: Option<u64>,
-    /// Older versions: their password and modification time.
-    versions: Vec<(Zeroizing<String>, Option<u64>)>,
+    expires: bool,
+    history: History,
     /// The older version being read.
     old: (Zeroizing<String>, Option<u64>),
-    tags: String,
-    override_url: String,
+    tags: Vec<String>,
+    override_urls: Vec<String>,
+}
+
+/// Previous passwords, built as the older versions are read, oldest first.
+#[derive(Default)]
+struct History {
+    seen: bool,
+    /// The password of the latest versions read.
+    run: Zeroizing<String>,
+    /// Replaced passwords with the time they were replaced.
+    replaced: VecDeque<(Zeroizing<String>, Option<u64>)>,
+    /// Passwords beyond the cap, oldest first.
+    left_out: usize,
+}
+
+impl History {
+    /// A version with `password`, saved at `time`; also the current entry,
+    /// last. Versions that keep the password change nothing.
+    fn version(&mut self, password: Zeroizing<String>, time: Option<u64>) {
+        if *password == *self.run {
+            return;
+        }
+        let replaced = std::mem::replace(&mut self.run, password);
+        if replaced.is_empty() {
+            return;
+        }
+        if self.replaced.len() >= MAX_PER_ITEM {
+            self.replaced.pop_front();
+            self.left_out += 1;
+        }
+        self.replaced.push_back((replaced, time));
+    }
 }
 
 #[derive(Default)]
@@ -145,6 +181,7 @@ struct Parser<'v> {
     entries: usize,
     attachments: usize,
     auto_type: usize,
+    expiring: usize,
     saw_file: bool,
 }
 
@@ -163,6 +200,7 @@ pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> 
         entries: 0,
         attachments: 0,
         auto_type: 0,
+        expiring: 0,
         saw_file: false,
     };
     loop {
@@ -210,6 +248,7 @@ pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> 
             "entries whose auto-type settings are not imported",
             parser.auto_type,
         ),
+        ("entries whose expiry date is not imported", parser.expiring),
     ] {
         if count > 0 {
             parser.vault.tally(what, count);
@@ -317,13 +356,23 @@ impl Parser<'_> {
                 let tags = std::mem::take(&mut *self.text);
                 if !tags.is_empty() {
                     match self.folder_item() {
-                        Some(item) => item.custom_fields.push(visible("Tags", tags)),
+                        Some(_) => self.add_folder_tags(tags)?,
                         None => self.vault.tally("tags of the root group not imported", 1),
                     }
                 }
             }
-            Tag::Tags => self.entry.tags = std::mem::take(&mut *self.text),
-            Tag::OverrideUrl => self.entry.override_url = std::mem::take(&mut *self.text),
+            Tag::Tags if !self.text.is_empty() => {
+                let tags = std::mem::take(&mut *self.text);
+                push_capped(&mut self.entry.tags, tags)?;
+            }
+            Tag::OverrideUrl if !self.text.is_empty() => {
+                let url = std::mem::take(&mut *self.text);
+                push_capped(&mut self.entry.override_urls, url)?;
+            }
+            // Times of older versions do not matter: an entry's own does.
+            Tag::Expires if self.stack.iter().rev().nth(1) == Some(&Tag::Entry) => {
+                self.entry.expires |= self.text.trim().eq_ignore_ascii_case("true");
+            }
             Tag::DefaultSequence => self.entry.has_auto_type |= !self.text.trim().is_empty(),
             Tag::Modified => {
                 let time = parse_time(&self.text);
@@ -337,11 +386,9 @@ impl Parser<'_> {
             Tag::Value => self.field.value = std::mem::take(&mut self.text),
             Tag::EntryString => self.end_field()?,
             Tag::OldEntry => {
-                if self.entry.versions.len() >= MAX_PER_ITEM {
-                    return Err(too_large_item());
-                }
-                let old = std::mem::take(&mut self.entry.old);
-                self.entry.versions.push(old);
+                let (password, time) = std::mem::take(&mut self.entry.old);
+                self.entry.history.seen = true;
+                self.entry.history.version(password, time);
             }
             Tag::Entry => self.end_entry()?,
             Tag::Group => {
@@ -365,6 +412,15 @@ impl Parser<'_> {
     fn folder_item(&mut self) -> Option<&mut crate::vault::Item> {
         let group = self.groups.last().filter(|g| g.folder.is_some())?;
         self.vault.items.get_mut(group.start)
+    }
+
+    fn add_folder_tags(&mut self, tags: String) -> Result<(), CoreError> {
+        match self.groups.last() {
+            Some(group) => self
+                .vault
+                .add_folder_field(group.start, visible("Tags", tags)),
+            None => Ok(()),
+        }
     }
 
     fn end_field(&mut self) -> Result<(), CoreError> {
@@ -405,15 +461,13 @@ impl Parser<'_> {
             _ if value.is_empty() => {}
             // Other strings, and repeated standard ones.
             key => {
-                if entry.custom_fields.len() >= MAX_PER_ITEM {
-                    return Err(too_large_item());
-                }
                 let hidden = field.hidden || key == "Password";
-                entry.custom_fields.push(CustomField {
+                let custom = CustomField {
                     name: field.key,
                     value: std::mem::take(&mut value),
                     hidden,
-                });
+                };
+                push_capped(&mut entry.custom_fields, custom)?;
             }
         }
         Ok(())
@@ -430,8 +484,9 @@ impl Parser<'_> {
             && entry.totp.is_none()
             && entry.custom_fields.is_empty()
             && entry.tags.is_empty()
-            && entry.override_url.is_empty()
-            && entry.versions.iter().all(|v| v.0.is_empty())
+            && entry.override_urls.is_empty()
+            && entry.history.run.is_empty()
+            && entry.history.replaced.is_empty()
         {
             let number = self.entries;
             self.vault
@@ -440,14 +495,15 @@ impl Parser<'_> {
         }
         self.attachments += usize::from(entry.has_attachment);
         self.auto_type += usize::from(entry.has_auto_type);
+        self.expiring += usize::from(entry.expires);
         let history = self.history(&mut entry);
-        for (name, value) in [
-            ("Tags", std::mem::take(&mut entry.tags)),
-            ("Override URL", std::mem::take(&mut entry.override_url)),
-        ] {
-            if !value.is_empty() {
-                entry.custom_fields.push(visible(name, value));
-            }
+        let tags = std::mem::take(&mut entry.tags).into_iter();
+        let urls = std::mem::take(&mut entry.override_urls).into_iter();
+        for field in tags
+            .map(|v| visible("Tags", v))
+            .chain(urls.map(|v| visible("Override URL", v)))
+        {
+            push_capped(&mut entry.custom_fields, field)?;
         }
         let name = item_name(
             std::mem::take(&mut entry.title),
@@ -475,30 +531,30 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// The previous passwords. A version's password was replaced when the next
-    /// version with another password was saved.
+    /// The previous passwords, dated by when each was replaced.
     fn history(&mut self, entry: &mut Entry) -> Vec<PasswordHistoryEntry> {
-        if entry.versions.is_empty() {
+        let mut history = std::mem::take(&mut entry.history);
+        if !history.seen {
             return Vec::new();
         }
         self.vault.tally(
             "entries with older versions, of which only the passwords are kept",
             1,
         );
-        let mut history = Vec::new();
-        let versions = std::mem::take(&mut entry.versions);
-        let mut versions = versions.into_iter().peekable();
-        while let Some((mut password, _)) = versions.next() {
-            let (next, time) = match versions.peek() {
-                Some((next, time)) => (next, *time),
-                None => (&entry.password, entry.modified),
-            };
-            if !password.is_empty() && *password != **next {
-                let password = std::mem::take(&mut *password);
-                history.push(old_password(password, time, self.vault));
-            }
+        history.version(entry.password.clone(), entry.modified);
+        if history.left_out > 0 {
+            self.vault.tally(
+                "oldest passwords left out of too long histories",
+                history.left_out,
+            );
         }
         history
+            .replaced
+            .into_iter()
+            .map(|(mut password, time)| {
+                old_password(std::mem::take(&mut *password), time, self.vault)
+            })
+            .collect()
     }
 }
 

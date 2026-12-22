@@ -12,7 +12,7 @@ use zeroize::Zeroize;
 
 use crate::CoreError;
 
-use super::{json_error, shorten, Builder, MAX_WARNINGS};
+use super::{json_error, shorten, Builder, MAX_WARNINGS, OTHERS};
 
 /// Most JSON values kept from one document.
 const MAX_NODES: usize = 4_000_000;
@@ -56,7 +56,7 @@ pub(super) fn read(data: &[u8], shape: &Shape, vault: &mut Builder) -> Result<Va
     }
     let value = result.map_err(|e| json_error(&e))?;
     for (name, count) in state.unknown {
-        vault.tally(format!("unknown field {name:?} ignored"), count);
+        vault.unknown_field(name, count);
     }
     if state.duplicates > 0 {
         vault.tally(
@@ -188,7 +188,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
                         if unknown.len() < MAX_WARNINGS || unknown.contains_key(&name) {
                             *unknown.entry(name).or_default() += 1;
                         } else {
-                            *unknown.entry("(others)".into()).or_default() += 1;
+                            *unknown.entry(OTHERS.into()).or_default() += 1;
                         }
                     }
                 }
