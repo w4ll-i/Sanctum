@@ -1955,6 +1955,72 @@ fn device_list_over_the_real_limit_is_compromised() {
 // JSON
 // ---------------------------------------------------------------------------
 
+fn json_text<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap()
+}
+
+#[test]
+fn an_unknown_operation_fails_only_the_record_that_holds_it() {
+    // What a newer version could write: an operation this one has never heard of.
+    let known = add(ROOT0, B, "b", 2);
+    let mut unknown = serde_json::to_value(&known).unwrap();
+    unknown["op"] = serde_json::json!({ "Rename": { "name": "x" } });
+    let records = [
+        serde_json::to_string(&add(ROOT0, G, "g", 1)).unwrap(),
+        unknown.to_string(),
+        serde_json::to_string(&known).unwrap(),
+    ];
+
+    // Parsed as one array, the whole batch is lost: the sync layer must not do this.
+    let batch = format!("[{}]", records.join(","));
+    assert!(serde_json::from_str::<Vec<SignedDeviceOp>>(&batch).is_err());
+
+    // Parsed one by one, only that record is.
+    let read: Vec<SignedDeviceOp> = records
+        .iter()
+        .filter_map(|record| serde_json::from_str(record).ok())
+        .collect();
+    assert_eq!(read.len(), 2);
+    assert_eq!(authorized(&rebuilt(&read)), [dev(G).id, dev(B).id].into());
+}
+
+#[test]
+fn a_field_added_to_an_operation_breaks_its_signature() {
+    // Signed by a version that has one more field, over the text it writes.
+    let op = add(ROOT0, B, "b", 2);
+    let received = |op_text: &str| -> SignedDeviceOp {
+        let part = |name: &str| serde_json::to_value(&op).unwrap()[name].to_string();
+        let message = format!(
+            "sanctum/v2/devop[{},{},{op_text},{},{}]",
+            part("account_id"),
+            part("list_id"),
+            json_text(&op.hlc),
+            json_text(&op.signer),
+        );
+        let sig = dev(ROOT0).identity.sign(message.as_bytes());
+        let record = format!(
+            r#"{{"account_id":{},"list_id":{},"op":{op_text},"hlc":{},"signer":{},"sig":{}}}"#,
+            part("account_id"),
+            part("list_id"),
+            json_text(&op.hlc),
+            json_text(&op.signer),
+            json_text(&sig),
+        );
+        serde_json::from_str(&record).unwrap()
+    };
+    let known = json_text(&op.op);
+    let newer = known.replace(r#""name":"b""#, r#""name":"b","colour":"red""#);
+    assert_ne!(known, newer);
+
+    let (mut list, _) = genesis();
+    assert_eq!(
+        list.insert(received(&newer)),
+        Err(CoreError::InvalidSignature)
+    );
+    // The same, without the field, is genuine.
+    list.insert(received(&known)).unwrap();
+}
+
 #[test]
 fn signed_ops_survive_json_and_still_verify() {
     let mut list = empty_list();

@@ -404,3 +404,14 @@ fn clock_holds_at_the_end_of_time() {
     clock.observe(&hlc(u64::MAX, 3, 2), u64::MAX).unwrap();
     assert_eq!(clock.last(), max);
 }
+
+#[test]
+fn a_timestamp_above_2_to_the_53_needs_exact_integers() {
+    // JavaScript's `JSON.parse` reads every number as a double: a relay that parses a record and
+    // writes it again would change this one, and so break its authentication.
+    let skewed = hlc((1 << 53) + 1, 0, 1);
+    let text = serde_json::to_string(&skewed).unwrap();
+    assert!(text.contains("9007199254740993"), "{text}");
+    assert_eq!(serde_json::from_str::<Hlc>(&text).unwrap(), skewed);
+    assert_ne!(skewed.wall_ms as f64 as u64, skewed.wall_ms);
+}

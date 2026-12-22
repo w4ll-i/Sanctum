@@ -860,8 +860,8 @@ Tests: `tests/generator.rs::hibp_prefix_of_password_is_5baa6`,
 ## WASM bindings and their limits
 
 The bindings export: create and unlock an account, read the bundle, compare two
-bundles, encrypt and decrypt an item, lock, password and passphrase generation and scoring, the two
-HIBP functions, the imports, and reading a pairing link.
+bundles, encrypt and decrypt an item, lock, password and passphrase generation
+and scoring, the two HIBP functions, the imports, and reading a pairing link.
 
 They do **not** export password change, recovery, account key rotation,
 tombstones, merge, the device list or the pairing steps.
@@ -893,6 +893,60 @@ with `--features test-vectors`; `cargo test` does not run it. The native side
 of its vectors is checked here.
 
 Tests: `tests/vectors.rs::committed_vectors_are_up_to_date`.
+
+## Relays written in JavaScript
+
+**A relay must handle records as opaque text.** The `wall_ms` of an `hlc` is a
+64-bit integer and can exceed 2^53: a broken or hostile device can make such a
+timestamp, and `edit_hlc` then stamps above it. `JSON.parse` turns it into a
+nearby double without an error, and writing it back gives another timestamp, so
+the record no longer authenticates and is lost. Store and forward the text as it
+was received, and let the core (compiled to WASM) or a parser with exact
+integers read the fields. The `generation` of an account bundle stays within
+2^53 - 1 and does not have this problem.
+
+Tests: `tests/hlc.rs::a_timestamp_above_2_to_the_53_needs_exact_integers`.
+
+## How the formats evolve
+
+There is no version negotiation. Software reads the formats it knows and refuses
+the others.
+
+| Part | Its version | What older software does with a newer one |
+|---|---|---|
+| Encryption envelope | first two bytes: version `0x02` and algorithm `0x01` | `Malformed` |
+| Account bundle | `version`, 2 | `Malformed` |
+| Pairing offer | `v`, 2; unknown fields are refused | refused, so the pairing does not start |
+| Keys, AADs, MACs and signatures | the `sanctum/v2/` prefix of their labels | authentication fails |
+| Item (the plaintext) | none; unknown fields are refused at every level | `Malformed`: the item cannot be read, but nothing is stripped from it |
+| `EncryptedItem`, `SignedDeviceOp`, `hlc` | none of their own | see below |
+| Pairing messages after the offer | none of their own: the offer's version covers them | the pairing fails |
+
+Rules for a change:
+
+- **Account bundle.** An unknown field is ignored on reading and lost on the next
+  write. Any new field needs a new `version`.
+- **`EncryptedItem` and `SignedDeviceOp`.** An unknown field next to the known
+  ones is ignored and is not authenticated. One inside a device operation breaks
+  the signature for older software. A change that matters needs a new label.
+- **A new kind of `DeviceOp`** cannot be parsed by older software. **The sync
+  layer must parse device operations one at a time, never a batch as one array**:
+  otherwise a single unknown operation makes the whole batch fail, and the
+  revocations in it are lost with it. For a record it cannot parse, it keeps and
+  forwards the text, and tells the user that this software is too old: the list
+  it shows may then be incomplete.
+- **During pairing** the operations are part of one authenticated message. An
+  unknown one makes the joiner refuse the Welcome (`Malformed`). That fails
+  closed: update the software of the joiner first.
+
+Tests: `tests/devices.rs::an_unknown_operation_fails_only_the_record_that_holds_it`,
+`tests/devices.rs::a_field_added_to_an_operation_breaks_its_signature`,
+`tests/account.rs::unlock_rejects_unsupported_bundle_version`,
+`tests/aead.rs::unknown_version_is_malformed`,
+`tests/aead.rs::unknown_algorithm_is_malformed`,
+`tests/pairing.rs::parse_offer_rejects_any_other_version`,
+`tests/pairing.rs::parse_offer_rejects_unknown_fields`,
+`tests/vault.rs::unknown_item_fields_are_refused`.
 
 ## Known limits
 
