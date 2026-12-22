@@ -10,3 +10,7 @@ nginx/certs/
 /target
 crates/wasm/pkg/
 crates/wasm/pkg-default/
+
+# Files made by the README commands
+/cert.pem
+/sanctum-backup/

@@ -1,0 +1,77 @@
+name: release
+
+# Pushing a tag such as v1.0.0 installs that version with Docker, as a user
+# would, checks that it works, then publishes the GitHub release. Pushing a
+# release-* branch runs the same checks without publishing.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release-*"]
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Release notes exist
+        if: github.ref_type == 'tag'
+        run: test -s ".github/release-notes/$GITHUB_REF_NAME.md"
+
+      - name: Install with the default settings
+        run: docker compose up -d --build --wait --wait-timeout 180
+
+      - name: Create an account and log in
+        run: |
+          key=$(printf 'b%.0s' $(seq 64)); salt=$(printf 'a%.0s' $(seq 64))
+          post() { curl -sk --retry 5 --retry-connrefused -o /tmp/out -w '%{http_code}' -H "Origin: $1" -H 'Content-Type: application/json' -d "$3" "$1$2"; }
+          expect() { echo "$1: got $3, want $2"; [ "$2" = "$3" ] || { cat /tmp/out; exit 1; }; }
+          for url in https://localhost https://127.0.0.1; do
+            mail="ci-$(echo "$url" | tr -dc a-z0-9)@example.com"
+            expect "register at $url" 201 "$(post "$url" /api/auth/register "{\"email\":\"$mail\",\"username\":\"ci-user\",\"masterPasswordHash\":\"$key\",\"kdfParams\":{\"algorithm\":\"argon2id\",\"iterations\":3,\"memory\":65536,\"parallelism\":4,\"salt\":\"$salt\"},\"protectedSymmetricKey\":\"$key\"}")"
+            expect "log in at $url" 200 "$(post "$url" /api/auth/login "{\"email\":\"$mail\",\"masterPasswordHash\":\"$key\"}")"
+          done
+          code=$(curl -sk -o /tmp/out -w '%{http_code}' -H 'Origin: https://evil.example' https://localhost/api/setup/status)
+          expect "foreign origin" 403 "$code"
+          curl -sk https://localhost/ -D - -o /dev/null | grep -i 'content-security-policy' | grep -q api.pwnedpasswords.com
+
+      - name: README commands (certificate, backup)
+        run: |
+          docker compose exec -T nginx openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+            -keyout /etc/nginx/certs/key.pem -out /etc/nginx/certs/cert.pem \
+            -subj "/CN=Sanctum" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.1.50"
+          docker compose restart nginx
+          docker compose cp nginx:/etc/nginx/certs/cert.pem ./cert.pem
+          curl -s --retry 10 --retry-all-errors --cacert cert.pem https://localhost/health
+          docker compose stop sanctum
+          docker compose cp sanctum:/app/backend/data ./sanctum-backup
+          docker compose start sanctum
+          test -s sanctum-backup/sanctum.db
+
+      - name: Logs
+        if: failure()
+        run: docker compose logs
+
+  publish:
+    needs: check
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Sanctum $GITHUB_REF_NAME" --notes-file ".github/release-notes/$GITHUB_REF_NAME.md"
