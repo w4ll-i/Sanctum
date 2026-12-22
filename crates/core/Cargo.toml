@@ -4,6 +4,7 @@ description = "Sanctum v2 core: post-quantum hybrid crypto, vault format and syn
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+rust-version.workspace = true
 
 [features]
 # Exposes `aead::seal_with_nonce` (caller-chosen nonce) for known-answer tests.

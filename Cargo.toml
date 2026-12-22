@@ -6,6 +6,8 @@ members = ["crates/core", "crates/wasm"]
 version = "0.1.0"
 edition = "2021"
 publish = false
+# The lowest version that builds the locked dependencies and this code (ml-kem and others need it).
+rust-version = "1.89"
 
 # Optimize dependencies even in dev/test builds: Argon2id at 64 MiB is far too slow unoptimized.
 [profile.dev.package."*"]
