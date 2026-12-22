@@ -43,6 +43,8 @@ struct Vectors {
 #[derive(Serialize, Deserialize)]
 struct Deterministic {
     argon2id: Argon2Vector,
+    /// Several lanes, which WASM runs one after the other.
+    argon2id_p4: Argon2Vector,
     hkdf32: HkdfVector,
     seal: SealVector,
     device: DeviceVector,
@@ -101,6 +103,29 @@ struct Generated {
     vault: VaultVector,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+struct VaultKeys {
+    master_key_hex: String,
+    wrap_key_hex: String,
+    auth_key_hex: String,
+    account_key_hex: String,
+    item_key_hex: String,
+}
+
+fn vault_keys(password: &str, bundle: &AccountBundle, item: &EncryptedItem) -> VaultKeys {
+    let account = unlock(password, bundle).unwrap();
+    let master = derive_master_key(password, &bundle.salt, &bundle.kdf).unwrap();
+    let aad = [b"sanctum/v2/itemkey".as_slice(), item.id.as_bytes()].concat();
+    let item_key = open(account.account_key(), &item.wrapped_item_key, &aad).unwrap();
+    VaultKeys {
+        master_key_hex: hex(master.expose()),
+        wrap_key_hex: hex(hkdf32(master.expose(), b"sanctum/v2/wrap").expose()),
+        auth_key_hex: hex(account.auth_key.expose()),
+        account_key_hex: hex(account.account_key().expose()),
+        item_key_hex: hex(&item_key),
+    }
+}
+
 /// Encapsulated to the device of `DeviceVector`.
 #[derive(Serialize, Deserialize)]
 struct KemVector {
@@ -113,6 +138,9 @@ struct KemVector {
 struct VaultVector {
     password: String,
     bundle: AccountBundle,
+    /// The keys behind `bundle` and `encrypted_item`: what the parity test
+    /// searches the WASM memory for.
+    keys: VaultKeys,
     item: Item,
     encrypted_item: EncryptedItem,
 }
@@ -129,11 +157,24 @@ fn device() -> DeviceIdentity {
     DeviceIdentity::from_seed(Zeroizing::new(sequence(0xA0)))
 }
 
+fn argon2_vector(password: &str, salt: [u8; 32], kdf: KdfParams) -> Argon2Vector {
+    let master = derive_master_key(password, &salt, &kdf).unwrap();
+    Argon2Vector {
+        password: password.into(),
+        salt_hex: hex(&salt),
+        kdf,
+        master_key_hex: hex(master.expose()),
+    }
+}
+
 fn deterministic() -> Deterministic {
     // Accented, to cover the NFC normalization on both targets.
     let password = "caf\u{e9} s\u{e9}same";
     let salt: [u8; 32] = sequence(0);
-    let master = derive_master_key(password, &salt, &KdfParams::MIN).unwrap();
+    let four_lanes = KdfParams {
+        p: 4,
+        ..KdfParams::MIN
+    };
 
     let ikm: [u8; 32] = sequence(0x20);
     let info = "sanctum/v2/test-vector";
@@ -155,12 +196,8 @@ fn deterministic() -> Deterministic {
     let (prefix, suffix) = hibp_prefix_suffix("password");
 
     Deterministic {
-        argon2id: Argon2Vector {
-            password: password.into(),
-            salt_hex: hex(&salt),
-            kdf: KdfParams::MIN,
-            master_key_hex: hex(master.expose()),
-        },
+        argon2id: argon2_vector(password, salt, KdfParams::MIN),
+        argon2id_p4: argon2_vector(password, salt, four_lanes),
         hkdf32: HkdfVector {
             ikm_hex: hex(&ikm),
             info: info.into(),
@@ -229,6 +266,7 @@ fn generate() -> Generated {
         },
         vault: VaultVector {
             password: password.into(),
+            keys: vault_keys(password, &bundle, &encrypted_item),
             bundle,
             item,
             encrypted_item,
@@ -254,6 +292,10 @@ fn check(vectors: &Vectors) {
     let account = unlock(&vault.password, &vault.bundle).unwrap();
     let item = decrypt_item(account.account_key(), &vault.encrypted_item).unwrap();
     assert!(item == vault.item);
+    assert_eq!(
+        vault_keys(&vault.password, &vault.bundle, &vault.encrypted_item),
+        vault.keys
+    );
 
     let seal = &vectors.deterministic.seal;
     let envelope: Vec<u8> = (0..seal.envelope_hex.len())

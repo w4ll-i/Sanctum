@@ -1120,3 +1120,70 @@ fn decrypt_5000_items_fast() {
         "decrypting 5000 items took {elapsed:?}"
     );
 }
+
+/// A field the model does not know (a typo, or data of a newer version) is
+/// refused: accepted, it would be lost at the next save.
+#[test]
+fn unknown_item_fields_are_refused() {
+    let base = |kind: serde_json::Value| {
+        serde_json::json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "kind": kind,
+            "name": "n",
+            "favorite": false,
+            "notes": "",
+            "custom_fields": [],
+            "password_history": [],
+            "created_ms": 1,
+            "updated_ms": 1,
+        })
+    };
+    let kinds = [
+        serde_json::json!({"type": "login", "username": "u", "password": "p", "uris": []}),
+        serde_json::json!({"type": "passkey", "rp_id": "r", "rp_name": "r", "user_handle": "",
+            "user_name": "u", "credential_id": "", "private_key_pkcs8": "", "alg": -7,
+            "sign_count": 0}),
+        serde_json::json!({"type": "card", "holder": "", "number": "", "exp_month": "",
+            "exp_year": "", "cvv": "", "brand": ""}),
+        serde_json::json!({"type": "secure_note"}),
+        serde_json::json!({"type": "identity", "title": "", "first_name": "", "last_name": "",
+            "email": "", "phone": "", "address": ""}),
+        serde_json::json!({"type": "folder"}),
+    ];
+    let parse = serde_json::from_value::<Item>;
+    for kind in kinds {
+        // The absent optional fields (`folder_id`, `icon`, `totp`, `parent_id`)
+        // are still accepted, and what is written is read back.
+        let item = parse(base(kind.clone())).expect("older data without optional fields");
+        let written = serde_json::to_value(&item).unwrap();
+        assert!(parse(written).unwrap() == item);
+
+        let mut extra = kind.clone();
+        extra["totpp"] = "x".into();
+        assert!(parse(base(extra)).is_err(), "kind.totpp accepted in {kind}");
+
+        let mut extra = base(kind);
+        extra["folderId"] = serde_json::Value::Null;
+        assert!(parse(extra).is_err(), "folderId accepted");
+    }
+
+    let note = serde_json::json!({"type": "secure_note"});
+    for (field, value) in [
+        (
+            "custom_fields",
+            serde_json::json!([{"name": "a", "value": "b", "hidden": false, "x": 1}]),
+        ),
+        (
+            "password_history",
+            serde_json::json!([{"password": "a", "changed_ms": 1, "x": 1}]),
+        ),
+        (
+            "icon",
+            serde_json::json!({"custom": {"mime": "a/b", "data": "", "x": 1}}),
+        ),
+    ] {
+        let mut item = base(note.clone());
+        item[field] = value;
+        assert!(parse(item).is_err(), "unknown field accepted in {field}");
+    }
+}

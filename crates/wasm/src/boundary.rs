@@ -1,7 +1,7 @@
 //! What every value goes through on its way into or out of JavaScript: size and
 //! shape checks, wiped copies, and errors with a `code`.
 
-use js_sys::{JsString, Reflect, Uint8Array};
+use js_sys::{Function, JsString, Number, Object, Reflect, Uint8Array};
 use sanctum_core::CoreError;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -88,21 +88,54 @@ pub(crate) fn secret(
     Ok(text)
 }
 
+/// The length of a typed array, read with the getter of the language itself:
+/// a subclass or an own property can make `data.length` say anything.
+fn real_length(data: &Uint8Array) -> Option<u32> {
+    let prototype = Object::get_prototype_of(&Uint8Array::new_with_length(0));
+    let typed_array = Object::get_prototype_of(&prototype);
+    let descriptor = Object::get_own_property_descriptor(&typed_array, &"length".into());
+    let getter: Function = Reflect::get(&descriptor, &"get".into())
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    // Throws, and so returns `None`, on anything that is not a typed array.
+    let length = getter.call0(data).ok()?.as_f64()?;
+    Some(length as u32)
+}
+
 /// A copy of a `Uint8Array` of at most `max` bytes, wiped on drop.
 pub(crate) fn bytes(data: &Uint8Array, max: usize) -> Result<Zeroizing<Vec<u8>>, JsValue> {
+    let not_bytes = || malformed("data must be a Uint8Array");
     if !data.is_instance_of::<Uint8Array>() {
-        return Err(malformed("data must be a Uint8Array"));
+        return Err(not_bytes());
     }
-    let length = data.length() as usize;
-    if length > max {
+    let length = real_length(data).ok_or_else(not_bytes)?;
+    if Reflect::get(data, &"length".into())
+        .ok()
+        .and_then(|v| v.as_f64())
+        != Some(length.into())
+    {
+        return Err(malformed("data has an inconsistent length"));
+    }
+    if length as usize > max {
         return Err(too_large("data"));
     }
     let mut bytes = Zeroizing::new(Vec::new());
     bytes
-        .try_reserve_exact(length)
+        .try_reserve_exact(length as usize)
         .map_err(|_| too_large("data"))?;
-    bytes.resize(length, 0);
-    data.copy_to(&mut bytes);
+    bytes.resize(length as usize, 0);
+    // A detached buffer has length 0 and cannot be copied from.
+    if length > 0 {
+        // A plain array of our own: nothing on it is overridden. Copying from a
+        // typed array reads its real content, whatever its properties say.
+        let copy = Uint8Array::new(data);
+        if copy.length() != length {
+            return Err(malformed("data has an inconsistent length"));
+        }
+        copy.copy_to(&mut bytes);
+        copy.fill(0, 0, length);
+    }
     Ok(bytes)
 }
 
@@ -155,11 +188,14 @@ impl std::io::Write for ByteCount {
     }
 }
 
-/// A time in Unix-epoch milliseconds, from a JavaScript number.
-pub(crate) fn millis(now_ms: f64) -> Result<u64, JsValue> {
+/// A time in Unix-epoch milliseconds, from a JavaScript number. Nothing else is
+/// converted to one (`null` is not 0).
+pub(crate) fn millis(now_ms: &Number) -> Result<u64, JsValue> {
+    let invalid = || malformed("time must be a whole number of milliseconds");
+    let now_ms = now_ms.as_f64().ok_or_else(invalid)?;
     if now_ms.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&now_ms) {
         Ok(now_ms as u64)
     } else {
-        Err(malformed("time must be a whole number of milliseconds"))
+        Err(invalid())
     }
 }

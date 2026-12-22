@@ -4,7 +4,7 @@
 //! `tests/check-exports.mjs` enforces that. All their names start with
 //! `testVector`.
 
-use sanctum_core::aead::seal_with_nonce;
+use sanctum_core::aead::{open, seal_with_nonce};
 use sanctum_core::identity::{DeviceIdentity, DevicePublic, HybridCiphertext, HybridSignature};
 use sanctum_core::kdf::{derive_master_key, hkdf32, KdfParams};
 use sanctum_core::SecretKey32;
@@ -68,6 +68,14 @@ pub fn seal(key_hex: &str, nonce_hex: &str, plaintext: &str, aad: &str) -> Resul
         plaintext.as_bytes(),
         aad.as_bytes(),
     )))
+}
+
+/// Opens an envelope; the plaintext in hex.
+#[wasm_bindgen(js_name = testVectorOpen)]
+pub fn open_envelope(key_hex: &str, envelope_hex: &str, aad_hex: &str) -> Result<String, JsValue> {
+    let key = SecretKey32::from_bytes(array(key_hex)?);
+    let plaintext = open(&key, &unhex(envelope_hex)?, &unhex(aad_hex)?).map_err(core_error)?;
+    Ok(hex(&plaintext))
 }
 
 #[wasm_bindgen(js_name = testVectorDevice)]

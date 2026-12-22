@@ -16,12 +16,41 @@ WebAssembly.Instance = function (...args) {
 };
 
 const require = createRequire(import.meta.url);
-const sanctum = require("../pkg/sanctum_wasm.js");
+const PACKAGE = require.resolve("../pkg/sanctum_wasm.js");
+/** A new instance of the package, with its own memory. */
+function load() {
+  delete require.cache[PACKAGE];
+  const api = require(PACKAGE);
+  const memory = wasmMemory;
+  return { api, holds: (needle) => Buffer.from(memory.buffer).includes(needle) };
+}
+const { api: sanctum, holds: inMemory } = load();
 const vectors = JSON.parse(
   readFileSync(new URL("../../../tests/vectors/core-vectors.json", import.meta.url), "utf8"),
 );
+
+// Records what is read from the vector file: every entry has to be used.
+const used = new Set();
+const track = (value, path) =>
+  value === null || typeof value !== "object"
+    ? value
+    : new Proxy(value, {
+        get(target, key) {
+          if (typeof key !== "string" || !Object.hasOwn(target, key)) return target[key];
+          used.add(`${path}.${key}`);
+          return track(target[key], `${path}.${key}`);
+        },
+      });
+const leaves = (value, path) =>
+  value !== null && typeof value === "object" && Object.keys(value).length > 0
+    ? Object.entries(value).flatMap(([key, child]) => leaves(child, `${path}.${key}`))
+    : [path];
+/** A plain copy, for deep comparisons; reads, so marks as used, all of `value`. */
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
 const { Vault } = sanctum;
-const { deterministic: det, generated: gen } = vectors;
+const { comment, deterministic: det, generated: gen } = track(vectors, "");
+assert.match(comment, /TEST DATA ONLY/);
 
 /** `fn` throws an Error with this `code`, whose message does not hold `secret`. */
 function throwsCode(fn, code, secret) {
@@ -37,18 +66,21 @@ const flipped = (base64) => (base64[0] === "A" ? "B" : "A") + base64.slice(1);
 
 // --- vectors ----------------------------------------------------------------
 
-const { argon2id, hkdf32, seal, device, signature, hibp } = det;
-assert.equal(
-  sanctum.testVectorArgon2id(argon2id.password, argon2id.salt_hex, JSON.stringify(argon2id.kdf)),
-  argon2id.master_key_hex,
-);
+const { argon2id, argon2id_p4, hkdf32, seal, device, signature, hibp } = det;
+for (const argon2 of [argon2id, argon2id_p4]) {
+  assert.equal(
+    sanctum.testVectorArgon2id(argon2.password, argon2.salt_hex, JSON.stringify(argon2.kdf)),
+    argon2.master_key_hex,
+  );
+}
+assert.equal(argon2id_p4.kdf.p, 4);
 assert.equal(sanctum.testVectorHkdf32(hkdf32.ikm_hex, hkdf32.info), hkdf32.key_hex);
 assert.equal(
   sanctum.testVectorSeal(seal.key_hex, seal.nonce_hex, seal.plaintext, seal.aad),
   seal.envelope_hex,
 );
 assert.deepEqual(JSON.parse(sanctum.testVectorDevice(device.seed_hex)), {
-  public: device.public,
+  public: plain(device.public),
   fingerprint_text: device.fingerprint_text,
 });
 assert.deepEqual(JSON.parse(sanctum.hibpPrefixSuffix(hibp.password)), {
@@ -59,7 +91,7 @@ assert.deepEqual(JSON.parse(sanctum.hibpPrefixSuffix(hibp.password)), {
 // Signature: same bytes, the native one verifies, any alteration does not.
 assert.deepEqual(
   JSON.parse(sanctum.testVectorSign(device.seed_hex, signature.message)),
-  signature.signature,
+  plain(signature.signature),
 );
 const publicJson = JSON.stringify(device.public);
 const verify = (message, sig) =>
@@ -83,9 +115,9 @@ const { vault: native } = gen;
 const opened = Vault.unlock(native.password, JSON.stringify(native.bundle));
 assert.deepEqual(
   JSON.parse(opened.decryptItem(JSON.stringify(native.encrypted_item))),
-  native.item,
+  plain(native.item),
 );
-assert.deepEqual(JSON.parse(opened.bundle()), native.bundle);
+assert.deepEqual(JSON.parse(opened.bundle()), plain(native.bundle));
 opened.free();
 
 // --- public API -------------------------------------------------------------
@@ -102,13 +134,12 @@ assert.equal(JSON.parse(encrypted).prev_hlc, null);
 assert.equal(JSON.parse(vault.encryptItem(JSON.stringify(native.item), hlc, null)).prev_hlc, null);
 const second = vault.encryptItem(JSON.stringify(native.item), later, hlc);
 assert.deepEqual(JSON.parse(second).prev_hlc, JSON.parse(hlc));
-assert.deepEqual(JSON.parse(vault.decryptItem(second)), native.item);
+assert.deepEqual(JSON.parse(vault.decryptItem(second)), plain(native.item));
 
 const again = Vault.unlock(password, bundle);
-assert.deepEqual(JSON.parse(again.decryptItem(encrypted)), native.item);
+assert.deepEqual(JSON.parse(again.decryptItem(encrypted)), plain(native.item));
 
 // The password is not left in WASM memory once the calls have returned.
-const inMemory = (needle) => Buffer.from(wasmMemory.buffer).includes(needle);
 assert.equal(inMemory("7f3a91c2d8e4"), false, "password left in WASM memory");
 assert.equal(inMemory("parity-password-"), false, "password left in WASM memory");
 // The search does find a string that nothing wipes (a test export's argument).
@@ -153,6 +184,16 @@ for (const bad of [
 throwsCode(() => Vault.create("x".repeat(70_000), kdf), "Malformed");
 throwsCode(() => Vault.create(42, kdf), "Malformed");
 
+// A misspelled or unknown field is refused, not silently dropped.
+const item = plain(native.item);
+for (const bad of [
+  { ...item, folderId: null },
+  { ...item, kind: { ...item.kind, totpp: "x" } },
+  { ...item, kind: { type: "secure_note", totp: "x" } },
+]) {
+  throwsCode(() => vault.encryptItem(JSON.stringify(bad), hlc), "Malformed");
+}
+
 // Lock: every later call fails, `lock` itself can be repeated.
 vault.lock();
 vault.lock();
@@ -165,7 +206,7 @@ for (const call of [
 }
 vault.free();
 assert.throws(() => vault.bundle(), Error);
-assert.deepEqual(JSON.parse(again.decryptItem(encrypted)), native.item);
+assert.deepEqual(JSON.parse(again.decryptItem(encrypted)), plain(native.item));
 again.free();
 
 // Generators and score.
@@ -222,6 +263,38 @@ throwsCode(
 );
 throwsCode(() => sanctum.importSanctumV1(Buffer.from("{}"), "pw", 0), "Import");
 
+// `now_ms` must be a number: nothing is coerced.
+for (const now of [null, undefined, "0", "", 0n, {}, [], true, new Number(0)]) {
+  throwsCode(() => sanctum.importData("chrome-csv", csv, now), "Malformed");
+  throwsCode(() => sanctum.importSanctumV1(csv, "pw", now), "Malformed");
+}
+
+// A `Uint8Array` that lies about its length is refused, and nothing breaks.
+const lying = (real, claimed) =>
+  Object.defineProperty(new Uint8Array(real), "length", { get: () => claimed });
+class Short extends Uint8Array {
+  get length() {
+    return 1;
+  }
+}
+for (const data of [
+  lying(csv, 1),
+  lying(csv, csv.length + 1000),
+  lying(csv, -1),
+  lying(csv, "many"),
+  new Short(csv),
+  Object.create(Uint8Array.prototype),
+]) {
+  throwsCode(() => sanctum.importData("chrome-csv", data, 0), "Malformed");
+  throwsCode(() => sanctum.importSanctumV1(data, "pw", 0), "Malformed");
+}
+// An honest subclass or a view into a larger buffer is read as it is.
+const padded = new Uint8Array(csv.length + 8);
+padded.set(csv, 4);
+for (const data of [new Uint8Array(csv), padded.subarray(4, 4 + csv.length)]) {
+  assert.equal(JSON.parse(sanctum.importData("chrome-csv", data, 0)).items.length, 1);
+}
+
 // Pairing offers.
 for (const uri of ["", "garbage", "sanctum://pair?d=!!!", "x".repeat(10_000), null]) {
   throwsCode(() => sanctum.parseOffer(uri), "Malformed");
@@ -236,5 +309,94 @@ const offer = {
 };
 const uri = `sanctum://pair?d=${Buffer.from(JSON.stringify(offer)).toString("base64url")}`;
 assert.deepEqual(JSON.parse(sanctum.parseOffer(uri)), offer);
+
+// --- no key left behind ------------------------------------------------------
+
+{
+  const target = load(); // Only the public API runs here, so only it can leave keys.
+  const helper = load(); // Computes, in another memory, what to search for.
+  const bytes = (hex) => Buffer.from(hex, "hex");
+  const names = ["account", "auth", "master", "wrap"];
+  const absent = (keys, after) => {
+    for (const [name, hex] of Object.entries(keys)) {
+      assert.equal(target.holds(bytes(hex)), false, `${name} key left in memory after ${after}`);
+    }
+  };
+  /** The search finds the keys that are live, so it works. */
+  const present = (keys) => {
+    for (const [name, hex] of Object.entries(keys)) {
+      assert.equal(target.holds(bytes(hex)), true, `the search misses the live ${name} key`);
+    }
+  };
+
+  const keys = Object.fromEntries(names.map((n) => [n, native.keys[`${n}_key_hex`]]));
+  const itemKey = { item: native.keys.item_key_hex };
+  const live = { account: keys.account, auth: keys.auth };
+  const bundleJson = JSON.stringify(native.bundle);
+  const unlock = () => target.api.Vault.unlock(native.password, bundleJson);
+  absent({ ...keys, ...itemKey }, "loading");
+
+  let open = unlock();
+  present(live);
+  open.lock();
+  absent(keys, "unlock and lock");
+
+  open = unlock();
+  present(live);
+  open.free();
+  absent(keys, "unlock and free");
+
+  // Fails after the whole derivation: right password, damaged wrap.
+  const damaged = plain(native.bundle);
+  damaged.wrapped_account_key =
+    damaged.wrapped_account_key.slice(0, -4) + flipped(damaged.wrapped_account_key.slice(-4));
+  throwsCode(
+    () => target.api.Vault.unlock(native.password, JSON.stringify(damaged)),
+    "WrongPassword",
+  );
+  absent(keys, "a failed unlock");
+
+  open = unlock();
+  const decrypted = open.decryptItem(JSON.stringify(native.encrypted_item));
+  const sealed = JSON.parse(open.encryptItem(decrypted, hlc));
+  throwsCode(
+    () => open.decryptItem(JSON.stringify({ ...plain(native.encrypted_item), deleted: true })),
+    "Decrypt",
+  );
+  present(live);
+  open.lock();
+  const aad = (prefix, uuid) =>
+    Buffer.concat([Buffer.from(prefix), bytes(uuid.replaceAll("-", ""))]).toString("hex");
+  const unseal = (key, envelope, context) =>
+    helper.api.testVectorOpen(key, Buffer.from(envelope, "base64url").toString("hex"), context);
+  const freshItemKey = unseal(
+    keys.account,
+    sealed.wrapped_item_key,
+    aad("sanctum/v2/itemkey", sealed.id),
+  );
+  absent({ ...keys, ...itemKey, "new item": freshItemKey }, "item use and lock");
+
+  // A new account, whose keys only exist once it has been created.
+  const created = target.api.Vault.create(password, kdf);
+  const made = JSON.parse(created.bundle());
+  const master = helper.api.testVectorArgon2id(
+    password,
+    Buffer.from(made.salt, "base64url").toString("hex"),
+    kdf,
+  );
+  const wrap = helper.api.testVectorHkdf32(master, "sanctum/v2/wrap");
+  const fresh = {
+    master,
+    wrap,
+    auth: helper.api.testVectorHkdf32(master, "sanctum/v2/auth"),
+    account: unseal(wrap, made.wrapped_account_key, aad("sanctum/v2/account", made.account_id)),
+  };
+  present({ account: fresh.account, auth: fresh.auth });
+  created.lock();
+  absent(fresh, "create and lock");
+}
+
+const unused = leaves(vectors, "").filter((path) => !used.has(path));
+assert.deepEqual(unused, [], "entries of the vector file that nothing checked");
 
 console.log("all vectors match");

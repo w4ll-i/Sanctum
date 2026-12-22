@@ -4,6 +4,16 @@
 //! to JSON and seals. Folders are items too ([`ItemKind::Folder`]), so renaming
 //! or moving a folder synchronizes exactly like any other change.
 //!
+//! # Unknown fields are refused
+//!
+//! Reading an item rejects any field the model does not have, at every level.
+//! An item is rewritten as a whole when it is saved, so a field that was
+//! ignored on reading (a typo of a client, or data written by a newer version)
+//! would be lost without a word. A field added to the model later needs
+//! `#[serde(default)]` (or to be an `Option`) so that older items still read,
+//! and older versions of the app will refuse the newer items rather than strip
+//! them.
+//!
 //! # Secret hygiene
 //!
 //! Every type that carries a secret (password, TOTP seed, passkey private key,
@@ -63,6 +73,7 @@ fn redact_opt<T>(value: &Option<T>) -> Option<Redacted> {
 /// `created_ms` and `updated_ms` are Unix-epoch milliseconds supplied by the
 /// caller (the core never reads the clock).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct Item {
     #[zeroize(skip)]
     pub id: Uuid,
@@ -116,9 +127,19 @@ pub enum ItemKind {
     Passkey(PasskeyData),
     Card(CardData),
     /// A note with no data of its own: the text is [`Item::notes`].
+    #[serde(deserialize_with = "no_data")]
     SecureNote,
     Identity(IdentityData),
     Folder(FolderData),
+}
+
+/// serde ignores extra fields next to the tag of a unit variant, even with
+/// `deny_unknown_fields`: read what is left as an empty structure instead.
+fn no_data<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoData {}
+    NoData::deserialize(deserializer).map(|NoData {}| ())
 }
 
 impl Zeroize for ItemKind {
@@ -143,6 +164,7 @@ impl ZeroizeOnDrop for ItemKind {}
 
 /// A website or application login.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct LoginData {
     #[zeroize(skip)]
     pub username: String,
@@ -173,6 +195,7 @@ impl fmt::Debug for LoginData {
 /// secret: a clone wipes itself on drop like the original, and the (non
 /// constant-time) comparison is an accepted trade-off for a model type.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct PasskeyData {
     #[zeroize(skip)]
     pub rp_id: String,
@@ -213,6 +236,7 @@ impl fmt::Debug for PasskeyData {
 
 /// A payment card.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct CardData {
     #[zeroize(skip)]
     pub holder: String,
@@ -246,6 +270,7 @@ impl fmt::Debug for CardData {
 /// All of it is personal data: every field is wiped on drop and redacted in
 /// `Debug`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityData {
     pub title: String,
     pub first_name: String,
@@ -270,6 +295,7 @@ impl fmt::Debug for IdentityData {
 
 /// A folder. Folders are items, so they synchronize like any other item.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct FolderData {
     /// The enclosing folder, if nested.
     pub parent_id: Option<Uuid>,
@@ -284,7 +310,7 @@ pub struct FolderData {
 /// In JSON: `{"builtin": "<name>"}` or
 /// `{"custom": {"mime": "<type>", "data": "<base64url>"}}`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Icon {
     /// One of the icons shipped with the application, by name.
     Builtin(String),
@@ -299,6 +325,7 @@ pub enum Icon {
 
 /// A user-defined extra field.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct CustomField {
     #[zeroize(skip)]
     pub name: String,
@@ -321,6 +348,7 @@ impl fmt::Debug for CustomField {
 
 /// A previous password of a login.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct PasswordHistoryEntry {
     /// The old password (secret).
     pub password: String,
