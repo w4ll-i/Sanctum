@@ -6,6 +6,7 @@ pub mod aead;
 pub mod devices;
 mod encoding;
 pub mod error;
+pub mod generator;
 pub mod identity;
 pub mod import;
 pub mod kdf;
