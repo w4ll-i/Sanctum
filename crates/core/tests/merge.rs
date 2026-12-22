@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
+use sanctum_core::aead::seal;
 use sanctum_core::identity::DeviceId;
+use sanctum_core::kdf::hkdf32;
 use sanctum_core::sync::hlc::{Hlc, HlcClock, MAX_DRIFT_MS};
 use sanctum_core::sync::merge::{
     apply_local, apply_remote, apply_remote_verified, edit_hlc, unresolved_heads, ItemStore,
@@ -13,7 +15,7 @@ use sanctum_core::sync::merge::{
 use sanctum_core::vault::{
     encrypt_item, reencrypt_item, tombstone, verify_item, EncryptedItem, Item, ItemKind,
 };
-use sanctum_core::SecretKey32;
+use sanctum_core::{CoreError, SecretKey32};
 use uuid::Uuid;
 
 /// A plausible "now", in milliseconds since the Unix epoch (January 2027).
@@ -625,28 +627,64 @@ fn edits_over_a_skewed_version_overflow_the_history_without_a_conflict() {
 }
 
 #[test]
-fn a_version_older_than_the_one_it_follows_breaks_the_cap_guarantee() {
-    // The guarantee needs every version to be newer than those it follows. Here `odd` is stamped
-    // before the version it follows (something `edit_hlc` never does), and the next one follows
-    // `odd`. Once `odd` is dropped, the way to `ahead` is gone although `ahead` is still there.
+fn a_version_older_than_the_one_it_follows_never_reaches_a_client() {
+    // The cap guarantee needs every version to be newer than the one it follows. `odd` is not
+    // (something `edit_hlc` never does): the library refuses to write it, and a client refuses to
+    // merge it even when it is authentic.
+    let ahead = sealed(1, at(10), None);
+    let written = tombstone(&account_key(), uuid(1), at(1), Some(ahead.hlc), &[]);
+    assert!(matches!(written, Err(CoreError::Malformed(_))));
+
+    let mut aad = b"sanctum/v2/item".to_vec();
+    aad.extend_from_slice(uuid(1).as_bytes());
+    aad.extend_from_slice(&at(1).to_bytes());
+    aad.push(1);
+    aad.extend_from_slice(&ahead.hlc.to_bytes());
+    aad.extend_from_slice(&[0, 1]);
+    let tombstone_key = hkdf32(account_key().expose(), b"sanctum/v2/tombstone");
+    let odd = EncryptedItem {
+        blob: seal(&tombstone_key, b"", &aad),
+        ..dead(1, at(1), Some(ahead.hlc))
+    };
+    let mut store = MemoryStore::new();
+    let report = verified(&mut store, &mut clock(), vec![ahead.clone(), odd]);
+
+    assert_eq!(report.applied, vec![uuid(1)]);
+    assert_eq!(report.rejected, vec![uuid(1)]);
+    assert_eq!(stored(&store, 1).current, ahead);
+    assert!(stored(&store, 1).history.is_empty());
+}
+
+#[test]
+fn the_relay_merges_versions_that_follow_newer_ones_in_any_order() {
+    // Without the key nothing is checked. `odd` is older than `ahead`, which it follows; once it
+    // is dropped, the way to `ahead` is gone although `ahead` is still there, and the relay's flag
+    // is wrong. What matters is that every order gives the same state.
     let ahead = live(1, at(10), None);
     let odd = live(1, at(1), Some(ahead.hlc));
-    let mut store = MemoryStore::new();
-    remote(&mut store, vec![ahead, odd.clone()]);
+    let mut versions = vec![ahead, odd.clone()];
     let mut prev = odd.hlc;
-    for wall in 11..30 {
-        remote(&mut store, vec![live(1, at(wall), Some(prev))]);
+    for wall in 11..=30 {
+        versions.push(live(1, at(wall), Some(prev)));
         prev = at(wall);
-        assert!(!stored(&store, 1).conflict);
     }
+    let want = expected(&versions, uuid(1));
 
-    remote(&mut store, vec![live(1, at(30), Some(prev))]);
-
-    let item = stored(&store, 1);
-    assert_eq!(item.history.len(), HISTORY_CAP);
-    assert!(!hlcs(&item.history).contains(&odd.hlc));
-    assert!(item.conflict);
-    assert_eq!(unresolved_heads(&item), vec![at(10)]);
+    for start in 0..versions.len() {
+        let mut order = versions.clone();
+        order.rotate_left(start);
+        for order in [order.clone(), order.into_iter().rev().collect()] {
+            let mut store = MemoryStore::new();
+            for version in order {
+                remote(&mut store, vec![version]);
+            }
+            assert_eq!(state(&store, uuid(1)), want);
+            let item = stored(&store, 1);
+            assert!(!hlcs(&item.history).contains(&odd.hlc));
+            assert!(item.conflict);
+            assert_eq!(unresolved_heads(&item), vec![at(10)]);
+        }
+    }
 }
 
 #[test]

@@ -40,15 +40,20 @@
 //!   the newest one ([`ItemStore::changed_since`] hands out current versions
 //!   only), or the flag stays on.
 //! - **The cap.** Dropping the oldest versions never raises the flag by itself:
-//!   every version is newer than those it follows (that is what [`edit_hlc`]
-//!   is for, skewed clocks included), so all the versions on the way from
-//!   `current` to a kept one are newer than it and are kept too. It would not
-//!   hold for a version stamped older than the one it follows, which nothing
-//!   here refuses. Dropping can *clear* the flag: an unseen edit that 20 newer
+//!   every version is newer than those it follows, so all the versions on the way
+//!   from `current` to a kept one are newer than it and are kept too.
+//!   [`edit_hlc`] stamps edits that way, skewed clocks included, and a record
+//!   that breaks the rule is `Malformed`: nobody writes one, and
+//!   [`apply_remote_verified`] rejects it. Dropping can *clear* the flag: an unseen edit that 20 newer
 //!   versions have pushed out is gone, and no longer reported.
-//! - Links are data: on the unverified relay path they can be forged, even into
-//!   a cycle. Following them always ends, so this only affects what the flag
+//! - Links are data: on the unverified relay path they can be forged, to a newer
+//!   version or even into a cycle. Following them always ends, and the result is
+//!   still the same in any order, so this only affects what the relay's own flag
 //!   says.
+//! - **Rotation.** Versions sealed under the old account key do not verify under
+//!   the new one, so a gap still open then can no longer be filled. Synchronize
+//!   fully and settle conflicts before rotating (see
+//!   [`reencrypt_item`](crate::vault::reencrypt_item)).
 //!
 //! # Who calls what
 //!
@@ -182,7 +187,7 @@ pub struct MergeReport {
     /// the version being edited, and surface this list to the user.
     pub skewed: Vec<Uuid>,
     /// Records refused by [`apply_remote_verified`] because they do not
-    /// authenticate. They are never stored and never touch the clock. Always
+    /// authenticate or are malformed. They are never stored and never touch the clock. Always
     /// empty for [`apply_remote`].
     pub rejected: Vec<Uuid>,
 }
@@ -212,7 +217,8 @@ pub struct MergeReport {
 /// the same item again; otherwise two different records could share an `hlc`.
 ///
 /// "Greater than `current`" holds everywhere except at the absolute maximum
-/// timestamp, where there is nothing above (see [`HlcClock`]).
+/// timestamp, where there is nothing above (see [`HlcClock`]); an edit there can
+/// be refused as malformed.
 pub fn edit_hlc(clock: &mut HlcClock, current: Option<&Hlc>, now_ms: u64) -> Hlc {
     let ticked = clock.tick(now_ms);
     let Some(current) = current else {
@@ -287,7 +293,7 @@ pub fn apply_remote(
 /// This is what a client must call. A record that does not authenticate (a
 /// forged deletion, a blob or key that was altered or moved to another item, a
 /// rewritten `hlc`, `prev_hlc`, `merged` or `deleted`, a record of another
-/// account) or whose `merged` list is not valid goes to
+/// account), or whose `prev_hlc` or `merged` is not valid, goes to
 /// [`MergeReport::rejected`] and is dropped: it does not reach the store and does
 /// not move the clock. The others are merged exactly as by [`apply_remote`].
 ///

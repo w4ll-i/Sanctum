@@ -292,13 +292,16 @@ cannot be rewritten, and the `deleted` flag cannot be flipped. The item's own
 The records are authenticated with the account key, **not signed by a
 device**. Anyone who holds the account key can write any item or deletion.
 
-**Lineage.** `prev_hlc` is the version this one was made from. `merged` lists the
+**Lineage.** `prev_hlc` is the version this one was made from. It must be older
+than the version itself; if not, writing is refused as `Malformed`, and so is
+reading, once the record has authenticated (a forgery is still `Decrypt`).
+`merged` lists the
 other versions it knowingly resolves (see
 [Merge](#merge-conflicts-and-clock-skew)); it is empty for an ordinary edit. It
 must be strictly ascending, hold at most 20 entries, and each entry must be
 older than the version itself and differ from `prev_hlc`. Any other list is
-`Malformed`, when writing and when reading. The field is always present in JSON.
-No such check exists for `prev_hlc`.
+`Malformed`, when writing and when reading, before authentication. The field is
+always present in JSON.
 
 **Tombstones.** A deletion is a record with `deleted = true`, an empty
 `wrapped_item_key`, and a blob that seals an empty plaintext under
@@ -313,16 +316,24 @@ the whole item instead.
 key: new item key, new blob, a newer `hlc`, `prev_hlc` set to the old one.
 Tombstones are replaced the same way. Old item keys are not carried over. The
 new version has an empty `merged` list, so a pending conflict stays visible
-wherever the losing version is stored. A device that had not received that
-version cannot get it afterwards: it is sealed under the old key and no longer
-verifies. Synchronize and resolve conflicts before rotating. Stored history versions are not rewritten, and rotating is the caller's loop over the
-items: the core has no "rotate the whole vault" function.
+wherever the losing version is stored. Stored history versions are not
+rewritten, and rotating is the caller's loop over the items: the core has no
+"rotate the whole vault" function.
+
+**Before rotating, a device should synchronize fully and settle every
+conflict.** Versions sealed under the old key no longer verify under the new one.
+A device that had not received some of them never will: either it does not learn
+that an edit was lost, or it sees a gap and shows a conflict that no delivery can
+clear. The core does not check this; the application has to. If a device was
+stolen, do not let this delay the rotation for long: until it is done, the stolen
+key still works.
 
 Tests: `tests/vault.rs::blob_swapped_between_items_fails`,
 `tests/vault.rs::blob_replayed_with_new_hlc_fails`,
 `tests/vault.rs::tampered_prev_hlc_fails_decrypt`,
 `tests/vault.rs::tampered_merged_fails_decrypt`,
 `tests/vault.rs::an_invalid_merged_list_is_malformed`,
+`tests/vault.rs::a_version_must_be_newer_than_the_one_it_follows`,
 `tests/vault.rs::merged_is_always_written_and_required_in_json`,
 `tests/vault.rs::flipped_deleted_flag_fails`,
 `tests/vault.rs::envelope_id_must_match_inner_item_id`,
@@ -372,15 +383,15 @@ one of the versions in the history, however many edits came after it.
   or the versions behind the gap leave the history.
 - **The 20-version cap.** Dropping old versions never creates a conflict, because
   every version is newer than those it follows: whatever links the current
-  version to a kept one is kept too. `edit_hlc` guarantees that order, even over
-  a skewed version. The core does not refuse a `prev_hlc` that is not older; a
-  version stamped without `edit_hlc` could break the rule and raise a false
-  conflict.
+  version to a kept one is kept too. `edit_hlc` stamps edits in that order, even
+  over a skewed version, and a record that breaks it is `Malformed`, so a client
+  rejects it.
 - **What is still missed.** Once 20 newer versions have pushed an unseen edit out
   of the history, it is gone and the flag no longer reports it.
 
-On the unverified relay path links can be forged, even into cycles. The search
-still ends, and only the relay's own flag is affected.
+On the unverified relay path links can be forged, to newer versions or into
+cycles. The search still ends, the result is still the same in any order, and
+only the relay's own flag is affected.
 
 Authentication does not prove freshness. A relay can replay an old genuine
 record; it goes to the history of a device that already has newer ones, but a
@@ -395,7 +406,8 @@ Tests: `tests/merge.rs::merge_converges_in_any_order`,
 `tests/merge.rs::forged_cycles_terminate_and_can_be_resolved`,
 `tests/merge.rs::dropping_old_versions_never_creates_a_conflict`,
 `tests/merge.rs::edits_over_a_skewed_version_overflow_the_history_without_a_conflict`,
-`tests/merge.rs::a_version_older_than_the_one_it_follows_breaks_the_cap_guarantee`,
+`tests/merge.rs::a_version_older_than_the_one_it_follows_never_reaches_a_client`,
+`tests/merge.rs::the_relay_merges_versions_that_follow_newer_ones_in_any_order`,
 `tests/merge.rs::an_unseen_edit_pushed_out_of_the_history_is_no_longer_reported`,
 `tests/merge.rs::late_arrival_of_the_missing_version_clears_the_conflict`,
 `tests/merge.rs::history_cap_is_twenty`,

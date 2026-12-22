@@ -40,11 +40,16 @@
 //! - Rotating the account key re-encrypts every item as a *new version*
 //!   ([`reencrypt_item`]): fresh item key, fresh blob, a newer `hlc`.
 //!
-//! # The `merged` list
+//! # Lineage: `prev_hlc` and `merged`
 //!
-//! A version follows the one it was made from (`prev_hlc`). When it also
-//! settles a conflict, `merged` names the other versions its author has seen
-//! and resolved (see [`unresolved_heads`](crate::sync::merge::unresolved_heads)).
+//! A version follows the one it was made from (`prev_hlc`), which must be older:
+//! `prev_hlc < hlc`. Anything else is [`CoreError::Malformed`], when writing and,
+//! once the record has authenticated, when reading. The merge relies on it: it
+//! is why dropping old versions never makes a false conflict (see
+//! [`sync::merge`](crate::sync::merge)).
+//!
+//! When it also settles a conflict, `merged` names the other versions its author
+//! has seen and resolved (see [`unresolved_heads`](crate::sync::merge::unresolved_heads)).
 //! The list has a single valid form: strictly ascending (so without
 //! duplicates), at most [`HISTORY_CAP`] entries, each older than the version's
 //! own `hlc` and different from `prev_hlc`. Any other list is
@@ -119,7 +124,8 @@ pub struct EncryptedItem {
 /// # Errors
 ///
 /// [`CoreError::Malformed`] if the item has a custom icon larger than
-/// [`MAX_CUSTOM_ICON_BYTES`], or if `merged` is not strictly ascending, has more
+/// [`MAX_CUSTOM_ICON_BYTES`], if `prev_hlc` is not older than `hlc` (stamp edits
+/// with [`edit_hlc`](crate::sync::merge::edit_hlc)), or if `merged` is not strictly ascending, has more
 /// than [`HISTORY_CAP`] entries, or has one that is not older than `hlc` or is
 /// `prev_hlc` (all checked before anything is encrypted).
 pub fn encrypt_item(
@@ -137,6 +143,7 @@ pub fn encrypt_item(
         }
     }
 
+    check_prev(&hlc, prev_hlc.as_ref())?;
     let aad = blob_aad(&item.id, &hlc, prev_hlc.as_ref(), merged, false)?;
 
     let json = item_to_json(item)?;
@@ -166,7 +173,8 @@ pub fn encrypt_item(
 ///
 /// # Errors
 ///
-/// [`CoreError::Malformed`] if `merged` is not valid (see [`encrypt_item`]).
+/// [`CoreError::Malformed`] if `prev_hlc` is not older than `hlc` or `merged` is
+/// not valid (see [`encrypt_item`]).
 pub fn tombstone(
     account_key: &SecretKey32,
     id: Uuid,
@@ -174,6 +182,7 @@ pub fn tombstone(
     prev_hlc: Option<Hlc>,
     merged: &[Hlc],
 ) -> Result<EncryptedItem, CoreError> {
+    check_prev(&hlc, prev_hlc.as_ref())?;
     let aad = blob_aad(&id, &hlc, prev_hlc.as_ref(), merged, true)?;
     Ok(EncryptedItem {
         id,
@@ -205,7 +214,8 @@ pub fn tombstone(
 ///   authentication can be attempted.
 /// - [`CoreError::Malformed`] for a structural problem: a `merged` list that is
 ///   not in its only valid form (see the module documentation; checked first,
-///   so whether or not the record is authentic), an authentic tombstone
+///   so whether or not the record is authentic), an authentic record whose
+///   `prev_hlc` is not older than its `hlc`, an authentic tombstone
 ///   that carries a wrapped key (that field is not authenticated) or content,
 ///   a live item with a missing or truncated key or blob, a blob too short to
 ///   be an envelope.
@@ -228,7 +238,7 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
         let item_key = unwrap_item_key(account_key, e)?;
         open(&item_key, &e.blob, &aad)?;
     }
-    Ok(())
+    check_prev(&e.hlc, e.prev_hlc.as_ref())
 }
 
 /// Decrypts an item.
@@ -236,8 +246,8 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
 /// # Errors
 ///
 /// - [`CoreError::Malformed`] if `e` is a *genuine* tombstone (there is nothing
-///   to decrypt: `Malformed("tombstone")`), if `merged` is not valid (see
-///   [`verify_item`]), if the unwrapped item key is not 32 bytes, if the
+///   to decrypt: `Malformed("tombstone")`), if `prev_hlc` or `merged` is not
+///   valid (see [`verify_item`]), if the unwrapped item key is not 32 bytes, if the
 ///   decrypted content is not a valid item, or if the item inside carries a
 ///   different id than the envelope.
 /// - [`CoreError::Decrypt`] if authentication fails: wrong account key, or a
@@ -255,6 +265,7 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
     let aad = e.aad()?;
     let item_key = unwrap_item_key(account_key, e)?;
     let json = open(&item_key, &e.blob, &aad)?;
+    check_prev(&e.hlc, e.prev_hlc.as_ref())?;
 
     // A fixed message: serde_json errors can quote the offending value.
     let item: Item = serde_json::from_slice(&json)
@@ -298,8 +309,10 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
 /// visible, as long as the losing version is still in the history. A device that
 /// has not received that version yet never will: it is sealed under the old key,
 /// so [`apply_remote_verified`](crate::sync::merge::apply_remote_verified) refuses
-/// it under the new one. Synchronize, and preferably resolve conflicts, *before*
-/// rotating.
+/// it under the new one. It then never learns of that edit, or, if a later
+/// version it does have depends on the missing one, shows a conflict that no
+/// delivery can clear. So **synchronize fully and settle the conflicts of every
+/// item before rotating**.
 ///
 /// # Errors
 ///
@@ -368,6 +381,16 @@ fn blob_aad(
     }
     aad.push(u8::from(deleted));
     Ok(aad)
+}
+
+/// `Malformed` unless the version is newer than the one it follows.
+fn check_prev(hlc: &Hlc, prev_hlc: Option<&Hlc>) -> Result<(), CoreError> {
+    if prev_hlc.is_some_and(|prev| prev >= hlc) {
+        return Err(CoreError::Malformed(
+            "a version must be newer than the one it follows".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The number of entries of a valid `merged` list, `Malformed` for any other

@@ -920,6 +920,70 @@ fn an_invalid_merged_list_is_malformed() {
 }
 
 #[test]
+fn a_version_must_be_newer_than_the_one_it_follows() {
+    let key = account_key();
+    let item = login_item(1);
+    let json = serde_json::to_vec(&item).unwrap();
+    let h = hlc(5, 1, 2);
+    let malformed = |result: Result<(), CoreError>, prev: Hlc| {
+        assert!(
+            matches!(result, Err(CoreError::Malformed(_))),
+            "{prev:?}: {result:?}"
+        );
+    };
+
+    // The version itself, then newer by device, counter and wall time.
+    for prev in [h, hlc(5, 1, 3), hlc(5, 2, 0), hlc(6, 0, 0)] {
+        malformed(
+            encrypt_item(&key, &item, h, Some(prev), &[]).map(drop),
+            prev,
+        );
+        malformed(tombstone(&key, item.id, h, Some(prev), &[]).map(drop), prev);
+
+        // Refused when reading as well, from a holder of the key who sealed exactly that.
+        let live = manual_envelope(&key, item.id, h, Some(prev), &[], &[7; 32], &json);
+        let dead = EncryptedItem {
+            deleted: true,
+            wrapped_item_key: Vec::new(),
+            blob: seal(
+                &hkdf32(key.expose(), b"sanctum/v2/tombstone"),
+                b"",
+                &blob_aad(item.id, &h, Some(&prev), &[], true),
+            ),
+            ..live.clone()
+        };
+        for e in [live, dead] {
+            malformed(verify_item(&key, &e), prev);
+            malformed(decrypt_item(&key, &e).map(drop), prev);
+            malformed(reencrypt_item(&key, &key, &e, hlc(9, 0, 1)).map(drop), prev);
+
+            // Authentication comes first: without the key, it is just a forgery.
+            let other = account_key();
+            assert_eq!(verify_item(&other, &e), Err(CoreError::Decrypt));
+            assert_eq!(decrypt_item(&other, &e).unwrap_err(), CoreError::Decrypt);
+        }
+        for good in [
+            encrypt_item(&key, &item, h, Some(hlc(4, 0, 1)), &[]).unwrap(),
+            tombstone(&key, item.id, h, Some(hlc(4, 0, 1)), &[]).unwrap(),
+        ] {
+            let rewritten = EncryptedItem {
+                prev_hlc: Some(prev),
+                ..good
+            };
+            assert_eq!(verify_item(&key, &rewritten), Err(CoreError::Decrypt));
+        }
+    }
+
+    // Just older is enough.
+    for prev in [hlc(5, 1, 1), hlc(5, 0, 9), hlc(4, 9, 9)] {
+        let live = encrypt_item(&key, &item, h, Some(prev), &[]).unwrap();
+        let dead = tombstone(&key, item.id, h, Some(prev), &[]).unwrap();
+        verify_item(&key, &live).unwrap();
+        verify_item(&key, &dead).unwrap();
+    }
+}
+
+#[test]
 fn merged_is_always_written_and_required_in_json() {
     let key = account_key();
     let merged = [hlc(2, 0, 1), hlc(3, 0, 1)];

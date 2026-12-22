@@ -47,6 +47,11 @@ jobs:
       - name: Test (all features)
         run: cargo test --workspace --locked --all-features
 
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+
       - name: Slow tests (release)
         run: cargo test --workspace --locked --release -- --ignored
 
