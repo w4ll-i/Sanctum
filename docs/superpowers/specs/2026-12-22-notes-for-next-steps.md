@@ -53,5 +53,4 @@ starts from this list.
 
 ## Before publication
 
-- `LICENSE` is proprietary while the design promises open source.
 - Fuzz targets for the parsers, `cargo audit` and a Rust 1.89 job in CI.
