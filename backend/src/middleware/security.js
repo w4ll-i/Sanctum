@@ -14,7 +14,8 @@ function configureHelmet() {
         scriptSrc: ["'self'", "'wasm-unsafe-eval'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
         imgSrc: ["'self'", 'data:'],
-        connectSrc: ["'self'"],
+        // The browser itself queries HIBP (first 5 characters of a SHA-1 hash only).
+        connectSrc: ["'self'", 'https://api.pwnedpasswords.com'],
         fontSrc: ["'self'"],
         objectSrc: ["'none'"],
         mediaSrc: ["'none'"],
@@ -29,27 +30,40 @@ function configureHelmet() {
 }
 
 /**
- * Configure CORS. Allowed origins are read from the ALLOWED_ORIGINS env var
- * (space-separated). Set this in .env or docker-compose.yml.
+ * True when the page was served by this very server: browsers also send an
+ * Origin header on same-origin POST, PUT and DELETE requests.
+ */
+function isSameOrigin(origin, req) {
+  try {
+    return new URL(origin).host === req.get('host');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Configure CORS. Same-origin requests are always allowed, whatever address the
+ * server is reached at (localhost, LAN IP, VPN name). Other origins have to be
+ * listed in the ALLOWED_ORIGINS env var (space-separated).
  */
 function configureCors() {
   const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173')
     .split(' ')
     .filter(Boolean);
 
-  return cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (mobile apps, curl, same-origin)
-      if (!origin || allowedOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        callback(new Error(`CORS: origin ${origin} not allowed`));
-      }
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
-    maxAge: 86400,
+  return cors((req, callback) => {
+    const origin = req.get('origin');
+    // No Origin header: same-origin GET, curl, native clients
+    if (origin && !allowedOrigins.includes(origin) && !isSameOrigin(origin, req)) {
+      return callback(new Error(`CORS: origin ${origin} not allowed`));
+    }
+    return callback(null, {
+      origin: true,
+      credentials: true,
+      methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+      maxAge: 86400,
+    });
   });
 }
 

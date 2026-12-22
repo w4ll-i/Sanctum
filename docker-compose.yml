@@ -34,7 +34,7 @@ services:
       - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:-}
       - JWT_ACCESS_EXPIRES=${JWT_ACCESS_EXPIRES:-15m}
       - JWT_REFRESH_EXPIRES=${JWT_REFRESH_EXPIRES:-7d}
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost https://localhost}
       - DB_PATH=/app/backend/data/sanctum.db
       - LOCKOUT_ATTEMPTS=${LOCKOUT_ATTEMPTS:-5}
       - LOCKOUT_DURATION_MS=${LOCKOUT_DURATION_MS:-900000}

@@ -33,6 +33,9 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
+  // Other sites (the HIBP breach check) — never handled nor cached here
+  if (url.origin !== self.location.origin) return;
+
   // API calls — always network, never cache (security critical)
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/health')) {
     event.respondWith(fetch(event.request));
