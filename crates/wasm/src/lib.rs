@@ -84,9 +84,9 @@ const MAX_HIBP_BODY: usize = 16 * 1024 * 1024;
 // Stack wiping
 // ---------------------------------------------------------------------------
 
-/// How much stack is wiped after a call that handles secrets. The deepest ones
-/// (account creation, unlock, v1 import) were measured at under 10 KiB; the
-/// WASM stack is 1 MiB.
+/// How much stack is wiped after a call that handles secrets; the WASM stack is
+/// 1 MiB. Account creation, unlock and v1 import were measured at under 10 KiB,
+/// but hostile, deeply nested item JSON reached about 28 KiB: do not shrink this.
 const SCRUB_BYTES: usize = 64 * 1024;
 
 /// Runs `body` in stack frames of its own, then wipes the stack they used.

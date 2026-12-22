@@ -17,3 +17,8 @@ pub mod vault;
 
 pub use error::CoreError;
 pub use secret::SecretKey32;
+
+/// Compiles and runs the example of the README with the doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

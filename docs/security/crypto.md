@@ -1,0 +1,648 @@
+# Sanctum v2 core cryptography
+
+This document describes what `sanctum-core` (the Rust crate in `crates/core`)
+and its JavaScript bindings (`crates/wasm`) do. It is written from the code. If
+the two disagree, the code is right and this document has a bug.
+
+**This code has had no independent security audit.** It uses published
+primitives from third-party crates, some of them pre-1.0. The way they are put
+together is this project's own design, and nobody outside the project has
+reviewed it.
+
+Only the core library and the bindings exist. There is no app, server,
+extension or sync transport yet. Where this document says "the caller" or "the
+application", that code still has to be written, and it carries obligations.
+
+## Reading this document
+
+Each section ends with the tests that check it, as `file::test_name`, relative
+to `crates/core`. `tests/docs.rs` fails if a cited test or a `sanctum/v2/`
+label stops existing. It cannot check the prose.
+
+```text
+cargo test -p sanctum-core
+cargo test -p sanctum-core --features test-vectors   # also the cross-target vectors
+```
+
+Notation: `||` is concatenation. `uuid` is the 16 bytes of a UUID. `JSON(x)` is
+compact `serde_json` output, fields in declaration order, binary fields as
+URL-safe base64 without padding. HKDF is HKDF-SHA-512 (RFC 5869) with no salt
+and a 32-byte output.
+
+## Threat model
+
+The assets are the vault contents and the keys that open them.
+
+| Adversary | What the design intends | What it does not cover |
+|---|---|---|
+| A thief of the stored data, or a curious server | Item contents, names, URLs and folders are encrypted. Opening them needs the master password or the recovery code. | Password guessing offline, at the cost of one Argon2id run per guess. Metadata (see [Known limits](#known-limits)). |
+| A malicious relay or server | It cannot forge, alter or delete items or device operations without the keys. Clients authenticate every record. | It can withhold, delay and replay. It can serve an old account bundle. |
+| A thief of a locked or unlocked device, without the master password | Cannot change the device list. | An unlocked device gives the thief the vault, and the account key lets them forge items. |
+| An attacker who saw the pairing QR code | Cannot make the new device accept their own key exchange. | If the user confirms without comparing the six digits, the attacker can receive the account key. |
+| A phishing pairing offer | The new device rejects a vault that its owner's password does not open. | The attempt still costs the user a pairing. |
+| Somebody who learned the master password | The user can rotate the device-list root, the password and the account key. | Everything the password opened until then, and any copy they kept. |
+| A later quantum computer, on recorded pairing traffic | The key exchange also uses ML-KEM-768, and signatures also use ML-DSA-65. | Weaknesses in those schemes or in their implementations that are not known today. |
+
+Out of scope: malware on a device while the vault is open, key loggers, a
+hostile build of the application, side channels, and a weak master password.
+The core has no password policy.
+
+`crates/core` has `#![forbid(unsafe_code)]`, opens no network connection or
+file, and reads no clock. Times are passed in by the caller. Public functions
+return `CoreError` on bad input instead of panicking. The documented
+exceptions are failures of the operating-system random generator and limits
+that no realistic input reaches.
+
+Tests: `tests/vault.rs::forged_tombstone_without_key_fails_verify`,
+`tests/devices.rs::stolen_device_cannot_add_or_revoke`,
+`tests/pairing.rs::forged_challenge_by_qr_holder_rejected`,
+`tests/pairing.rs::phishing_offer_vault_rejected_by_password_check`.
+
+## Key hierarchy
+
+```mermaid
+flowchart TD
+    PW[master password] -->|Argon2id with salt| MK[master key]
+    MK -->|HKDF wrap| WK[wrap key]
+    MK -->|HKDF auth| AK[auth key]
+    MK -->|HKDF devlist-root| RS[device-list root seed]
+    RC[recovery code] -->|HKDF recovery| RWK[recovery wrap key]
+    WK -->|seals| ACC[account key]
+    RWK -->|seals| ACC
+    ACC -->|seals| IK[item key, one per item version]
+    IK -->|seals| BLOB[item blob]
+    ACC -->|HKDF tombstone| TK[tombstone key]
+    TK -->|seals| TOMB[tombstone]
+    RS --> ROOT[root identity: signs device operations]
+    DS[device seed, random per device] --> DK[X25519, ML-KEM-768, Ed25519, ML-DSA-65]
+```
+
+| Key | How it is made | What it protects | Where it lives |
+|---|---|---|---|
+| Master password | chosen by the user | everything below it | the user's head; in memory while deriving |
+| Master key | Argon2id(NFC(password), salt, params) | source of the three sub-keys | memory, only during a derivation |
+| Wrap key | HKDF(master key, `sanctum/v2/wrap`) | the account key | memory, only during a call |
+| Auth key | HKDF(master key, `sanctum/v2/auth`) | proves the password to a server | memory of an unlocked account; meant to be sent to the server |
+| Device-list root seed | HKDF(master key, `sanctum/v2/devlist-root`) | membership of the device list | memory, only while signing; never stored |
+| Recovery code | 32 random bytes | the account key (second wrap) | shown once; kept offline by the user |
+| Recovery wrap key | HKDF(code bytes, `sanctum/v2/recovery`) | the account key | memory, only during a call |
+| Account key | 32 random bytes | item keys and tombstones | wrapped in the account bundle; in memory when unlocked; given to a paired device |
+| Item key | 32 random bytes, new at every encryption | one item blob | wrapped beside the blob |
+| Tombstone key | HKDF(account key, `sanctum/v2/tombstone`) | authenticity of deletions | memory, derived when needed |
+| Device seed | 32 random bytes | the four device key pairs | stored by the application (the core does not say how) |
+| Pairing session key | hybrid key exchange | SAS and Welcome | memory, one pairing |
+
+The **account bundle** is the stored, non-secret record: version (2),
+`account_id`, salt, KDF parameters, the wrapped account key and, optionally,
+the recovery wrap. It is not signed. The two wraps are bound to `account_id`,
+but the bundle as a whole can be replaced by an older one.
+
+The `auth_key` is only returned by the account functions, after the account
+key has been unwrapped or created. That is an API convention: `derive_master_key`
+and `hkdf32` are public.
+
+The three sub-keys are independent HKDF outputs. A server that learns the
+auth key cannot compute the wrap key from it, but it can use it to test
+password guesses offline.
+
+Changing the password keeps the account key, draws a new salt, and keeps the
+recovery wrap. Rotating the account key keeps the password and salt, and
+removes the recovery wrap.
+
+Tests: `src/kdf.rs::subkeys_use_the_documented_info_labels`,
+`src/kdf.rs::full_derivation_chain_known_answer`,
+`tests/account.rs::create_then_unlock`,
+`tests/account.rs::wrapped_key_uses_documented_aad`,
+`tests/account.rs::bundle_bound_to_account_id`,
+`tests/account.rs::change_password_keeps_account_key_and_old_password_fails`,
+`tests/account.rs::rotate_clears_recovery_key`,
+`tests/account.rs::devlist_root_follows_the_documented_derivation`.
+
+## Password derivation (Argon2id)
+
+The password is normalized to Unicode NFC, then Argon2id version 0x13 runs
+with a 32-byte random salt and a 32-byte output.
+
+| | memory (`m_kib`) | passes (`t`) | lanes (`p`) |
+|---|---|---|---|
+| Floor (`KdfParams::MIN`) | 65536 (64 MiB) | 3 | 1 |
+| Desktop default (`KdfParams::DESKTOP`) | 262144 (256 MiB) | 3 | 4 |
+| Ceiling (`KdfParams::MAX`) | 1048576 (1 GiB) | 10 | 16 |
+
+Parameters outside the floor and ceiling are refused (`WeakKdfParams`) before
+anything is derived. They come from stored data, so the floor stops a
+downgrade and the ceiling stops a hostile header from exhausting a device. The
+core does not calibrate parameters; the caller chooses them.
+
+Tests: `tests/kdf.rs::floor_and_desktop_presets_have_the_documented_values`,
+`tests/kdf.rs::rejects_params_below_floor`,
+`tests/kdf.rs::rejects_params_above_ceiling`,
+`tests/kdf.rs::nfc_and_nfd_passwords_derive_same_key`,
+`tests/kdf.rs::argon2id_known_answer`,
+`tests/kdf.rs::argon2id_known_answer_with_several_lanes`.
+
+## Encryption envelope (AEAD)
+
+Every encrypted blob in the core is XChaCha20-Poly1305 in this layout:
+
+| Offset | Length | Content |
+|---|---|---|
+| 0 | 1 | format version, `0x02` |
+| 1 | 1 | algorithm, `0x01` (XChaCha20-Poly1305) |
+| 2 | 24 | nonce, random for every call |
+| 26 | n | ciphertext, same length as the plaintext |
+| 26 + n | 16 | Poly1305 tag |
+
+The data the cipher authenticates is `0x02 || 0x01 || aad`. The caller's `aad`
+is not stored: the reader must rebuild it. So the envelope cannot be moved to
+another context, and its header cannot be changed.
+
+A blob shorter than 42 bytes, or with another version or algorithm, is
+`Malformed`. Any authentication failure is `Decrypt`, without saying why.
+Nonces are 192 bits and random, so no counter is kept.
+
+`aead::seal_with_nonce` exists only with the `test-vectors` Cargo feature.
+**Never enable that feature in a shipped build**: a repeated nonce under one
+key destroys both confidentiality and authenticity.
+
+Tests: `tests/aead.rs::envelope_layout`,
+`tests/aead.rs::header_is_authenticated`,
+`tests/aead.rs::seal_with_nonce_matches_independent_vector`,
+`tests/aead.rs::any_single_bit_flip_is_rejected`,
+`tests/aead.rs::minimum_length_with_bad_tag_is_decrypt_not_malformed`,
+`tests/aead.rs::two_seals_differ`.
+
+## Labels and input layouts
+
+Every domain-separation string of the core, with the exact input it is part of.
+`sig_message(m)` means the signature prefix applied to `m` (first row of the
+signature group).
+
+### HKDF `info`
+
+| Label | Input key material | `info` |
+|---|---|---|
+| `sanctum/v2/wrap` | master key | the label |
+| `sanctum/v2/auth` | master key | the label |
+| `sanctum/v2/devlist-root` | master key | the label |
+| `sanctum/v2/recovery` | 32 recovery code bytes | the label |
+| `sanctum/v2/tombstone` | account key | the label |
+| `sanctum/v2/dev/x25519` | device (or root) seed | the label |
+| `sanctum/v2/dev/mlkem-d` | device (or root) seed | the label |
+| `sanctum/v2/dev/mlkem-z` | device (or root) seed | the label |
+| `sanctum/v2/dev/ed25519` | device (or root) seed | the label |
+| `sanctum/v2/dev/mldsa` | device (or root) seed | the label |
+| `sanctum/v2/kem` | `ss_mlkem (32) \|\| ss_x25519 (32)` | `label \|\| mlkem_ct (1088) \|\| x25519_eph (32) \|\| recipient_x25519 (32) \|\| context` |
+| `sanctum/v2/pair/sas` | pairing session key | the label |
+| `sanctum/v2/pair/welcome` | pairing session key | the label |
+
+### AEAD associated data (before the two header bytes)
+
+| Label | Used for | `aad` |
+|---|---|---|
+| `sanctum/v2/account` | password wrap of the account key | `label \|\| account_id` |
+| `sanctum/v2/account-recovery` | recovery wrap of the account key | `label \|\| account_id` |
+| `sanctum/v2/itemkey` | wrapped item key | `label \|\| item_id` (34 bytes) |
+| `sanctum/v2/item` | item blob and tombstone | `label \|\| item_id \|\| hlc (28) \|\| prev \|\| deleted` |
+
+`prev` is `0x00`, or `0x01 || prev_hlc (28)`. `deleted` is `0x00` or `0x01`.
+The total is 61 or 89 bytes. The Welcome of a pairing uses the 32-byte
+transcript as its `aad`, with no label.
+
+An `hlc` in binary is `wall_ms` (u64 big-endian) `|| counter` (u32 big-endian)
+`|| device_id` (16).
+
+### MAC, signature and hash prefixes
+
+| Label | Kind | Input |
+|---|---|---|
+| `sanctum/v2/sig` | signature prefix, on **every** signature | `sig_message(m) = label \|\| m`, signed by Ed25519 and by ML-DSA-65 |
+| `sanctum/v2/devop` | device operation | `sig_message(label \|\| JSON([account_id, list_id, op, hlc, signer]))` |
+| `sanctum/v2/pair/challenge` | pairing challenge | `sig_message(label \|\| transcript (32) \|\| x25519_eph (32) \|\| mlkem_ct (1088))` |
+| `sanctum/v2/pair/join` | HMAC-SHA-256 keyed with the 16-byte token | `label \|\| JSON(joiner_public) \|\| name_len (u32 BE) \|\| name` |
+| `sanctum/v2/devpub` | SHA-256, device fingerprint | `label \|\| x25519 (32) \|\| mlkem768_ek (1184) \|\| ed25519 (32) \|\| mldsa65_vk (1952)` |
+
+In `JSON([...])`, `list_id` is base64url text.
+
+No test pins the string `sanctum/v2/recovery` to a known value; the recovery
+tests exercise it only through round trips. The other rows are pinned by the
+tests below and by those in the sections that follow.
+
+Tests: `tests/identity.rs::public_keys_follow_the_documented_derivation`,
+`tests/identity.rs::id_and_fingerprint_come_from_the_canonical_encoding`,
+`tests/identity.rs::kem_combiner_matches_the_documented_construction`,
+`tests/vault.rs::envelope_follows_the_documented_aad_layout`,
+`tests/vault.rs::tombstone_follows_the_documented_layout`,
+`tests/vault.rs::hlc_bytes_are_big_endian_wall_counter_device`,
+`src/devices.rs::signed_message_layout_is_pinned`,
+`tests/pairing.rs::join_request_carries_the_documented_mac`,
+`tests/vectors.rs::committed_vectors_are_up_to_date`.
+
+## Device identity, hybrid signatures and key exchange
+
+A device holds one random 32-byte seed. Four key pairs are derived from it on
+demand, with the five device labels above: X25519 and ML-KEM-768 for key
+exchange, Ed25519 and ML-DSA-65 for signatures. The ML-KEM seed is `d || z`.
+
+The device identifier is the first 16 bytes of the fingerprint.
+
+**Signatures.** A `HybridSignature` holds an Ed25519 signature (64 bytes) and
+an ML-DSA-65 signature (3309 bytes) of the same `sig_message`. ML-DSA uses the
+deterministic variant with an empty context string. Ed25519 is verified with
+`verify_strict`. Verification succeeds only if both succeed.
+
+**Key exchange.** The sender draws an ephemeral X25519 key and runs ML-KEM-768
+encapsulation. Both shared secrets go through HKDF with the `sanctum/v2/kem`
+layout above, which binds both ciphertexts, the recipient's X25519 key and a
+caller context. The construction is in the spirit of X-Wing, but it is **not**
+X-Wing and has no security proof of its own here.
+
+An all-zero X25519 shared secret (a small-order point) is refused on both
+sides. ML-KEM uses implicit rejection: a tampered ML-KEM ciphertext gives an
+unrelated key, not an error. The AEAD that uses the key detects it.
+
+A public key record from outside is untrusted. `DevicePublic::validate` checks
+lengths, the FIPS 203 encapsulation-key check, and that the Ed25519 key is a
+curve point.
+
+Tests: `tests/identity.rs::both_halves_are_required`,
+`tests/identity.rs::tampered_ed25519_half_fails`,
+`tests/identity.rs::tampered_mldsa_half_fails`,
+`tests/identity.rs::encapsulate_rejects_a_low_order_x25519_key`,
+`tests/identity.rs::decapsulate_rejects_a_low_order_ephemeral_key`,
+`tests/identity.rs::tampered_kem_ciphertext_gives_different_key_or_error`,
+`tests/identity.rs::validate_rejects_an_invalid_mlkem_key`.
+
+## Items, tombstones and rotation
+
+Each encryption of an item draws a fresh item key:
+
+```text
+wrapped_item_key = seal(account_key, item_key, aad = "sanctum/v2/itemkey" || id)
+blob             = seal(item_key, JSON(item), aad = "sanctum/v2/item" || id || hlc || prev || deleted)
+```
+
+The stored record is `{id, hlc, prev_hlc, deleted, wrapped_item_key, blob}`.
+The bindings mean that a blob or key cannot be moved to another item, an old
+version cannot be relabelled with a new timestamp, the lineage (`prev_hlc`)
+cannot be rewritten, and the `deleted` flag cannot be flipped. The item's own
+`id` inside the plaintext must match the envelope.
+
+The records are authenticated with the account key, **not signed by a
+device**. Anyone who holds the account key can write any item or deletion.
+
+**Tombstones.** A deletion is a record with `deleted = true`, an empty
+`wrapped_item_key`, and a blob that seals an empty plaintext under
+HKDF(account key, `sanctum/v2/tombstone`). A server without the account key
+cannot delete items.
+
+**Unknown fields.** Reading an item refuses any field the model does not have,
+so an older version of the software cannot silently drop newer data. It refuses
+the whole item instead.
+
+**Rotation.** `reencrypt_item` writes a *new version* under the new account
+key: new item key, new blob, a newer `hlc`, `prev_hlc` set to the old one.
+Tombstones are replaced the same way. Old item keys are not carried over. It
+clears the item's conflict flag, so conflicts should be resolved first. Stored
+history versions are not rewritten, and rotating is the caller's loop over the
+items: the core has no "rotate the whole vault" function.
+
+Tests: `tests/vault.rs::blob_swapped_between_items_fails`,
+`tests/vault.rs::blob_replayed_with_new_hlc_fails`,
+`tests/vault.rs::tampered_prev_hlc_fails_decrypt`,
+`tests/vault.rs::flipped_deleted_flag_fails`,
+`tests/vault.rs::envelope_id_must_match_inner_item_id`,
+`tests/vault.rs::every_encryption_uses_a_fresh_item_key_and_nonce`,
+`tests/vault.rs::genuine_tombstone_cannot_be_moved_or_replayed`,
+`tests/vault.rs::reencrypt_must_produce_a_newer_version`,
+`tests/vault.rs::reencrypting_a_forged_tombstone_fails`,
+`tests/vault.rs::unknown_item_fields_are_refused`.
+
+## Merge, conflicts and clock skew
+
+Items merge one by one. The result depends only on the **set** of versions
+seen, not on their order.
+
+- A version is identified by its `hlc`. Seeing it twice changes nothing.
+- The greatest `hlc` is the current version. `hlc` orders by wall time, then
+  counter, then device id.
+- The 20 versions before it are kept as history. Older ones are dropped.
+- A deletion is a version like any other. A later edit brings the item back.
+- `conflict` is set when the current version's `prev_hlc` is not the newest
+  history entry. It clears by itself if the missing version arrives.
+- Two different records with one `hlc` should not occur. If they do, the one
+  with the greater JSON serialization wins on every device.
+
+A client must use `apply_remote_verified`, which authenticates each record and
+rejects the rest. `apply_remote` checks nothing and is meant for a relay that
+has no key.
+
+**Clocks.** Each device keeps a hybrid logical clock. It does not move for a
+received timestamp more than one day (86,400,000 ms) ahead of local time. Such
+a record is still merged and reported in `MergeReport::skewed`. `edit_hlc`
+stamps an edit above the version it replaces, even a skewed one.
+
+**Limits of conflict detection.** Only the newest history entry is compared.
+If one device made two edits in a row while another made one older concurrent
+edit, the flag can stay clear. The older edit is still in the history, until 20
+newer versions push it out. No test covers this case.
+
+Authentication does not prove freshness. A relay can replay an old genuine
+record; it goes to the history of a device that already has newer ones, but a
+device that has none takes it as current.
+
+Tests: `tests/merge.rs::merge_converges_in_any_order`,
+`tests/merge.rs::concurrent_edits_keep_both_and_flag_conflict`,
+`tests/merge.rs::late_arrival_of_the_missing_version_clears_the_conflict`,
+`tests/merge.rs::history_cap_is_twenty`,
+`tests/merge.rs::same_hlc_different_content_converges`,
+`tests/merge.rs::forged_tombstone_is_rejected_by_verified_merge`,
+`tests/merge.rs::skewed_remote_is_stored_and_reported`,
+`tests/merge.rs::edit_on_top_of_skewed_version_wins`,
+`tests/hlc.rs::far_future_remote_does_not_poison_clock`.
+
+## Device list
+
+The device list is an append-only set of operations: `Add` a device, `Revoke`
+an id, `RotateRoot`. Only a **root identity** can sign them. The root is derived
+from the master password (and salt), with the same hybrid key types as a
+device. Unlocking the vault does not give it: the user types the password
+again, the operation is signed, and the root is dropped.
+
+**The pinned root.** A list starts from a root public key that the device
+already trusts: from creating the account, or from inside a pairing Welcome.
+It must never be taken from a relay alone.
+
+**`list_id`.** 16 random bytes drawn at genesis and signed into every
+operation. A list that is started again, even under the same root, refuses the
+old operations. `account_id` is signed too.
+
+**The root chain.** The chain is the pinned root followed by each
+`RotateRoot`'s `new_root`. Its tip is the current root. A rotation that would
+bring back an earlier root is refused.
+
+**Forks.** A root signs at most one `RotateRoot`. Two different ones mean two
+holders of that root. The list becomes `Compromised`: nobody is authorized and
+nothing can change. The user starts a new list. Two devices rotating at the
+same time also cause this.
+
+**Membership.** A `RotateRoot` carries a snapshot of members and revoked ids.
+
+```text
+revoked = every Revoke signed by any root of the chain
+        ∪ the revoked ids of every snapshot of the chain
+members = (snapshot of the latest rotation ∪ Adds by the current root) − revoked
+```
+
+So authorizing is limited to the current root's epoch, and **revocation is
+permanent**: a revoked id never returns, and a revoke signed by a retired root
+still counts. Whoever holds an old root can only remove devices or force the
+`Compromised` state. Timestamps decide nothing about authority.
+
+**Order of checks** on insertion: account and list, then whether the signer is
+in the chain (else `Unauthorized`, nothing else is examined), then exact
+duplicate, signature, format, cycle and capacity. `DeviceList::from_ops`
+applies a batch until nothing more applies, so order does not matter.
+
+**Capacity.** The limits fail closed.
+
+| Limit | Value | Beyond it |
+|---|---|---|
+| Stored operations | 4096 | the list becomes `Compromised` |
+| Members, and revoked ids, per snapshot | 1024 each | `RotateRoot` is refused; start a new list |
+| Device name | 64 characters | refused |
+
+Revoked ids accumulate for the life of a list. The core does not limit the
+byte size of an operation or of a batch: the sync layer has to.
+
+**Password change.** It changes the salt, so it changes the root. The caller
+must then call `rotate_root` with the old and new roots, on one device. The
+core does not do this for you.
+
+**What revocation does not do.** The core does not check item records against
+the device list. A revoked device keeps its copy of the account key and can
+still produce records that verify, if it can get them to you. After a theft:
+revoke, change the password, rotate the root, rotate the account key, and
+re-encrypt the items.
+
+Tests: `tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
+`tests/devices.rs::hlc_decides_nothing_about_authority`,
+`tests/devices.rs::operations_of_another_list_are_refused`,
+`tests/devices.rs::forked_root_marks_compromised`,
+`tests/devices.rs::adds_by_a_retired_root_are_ignored_after_rotation`,
+`tests/devices.rs::a_retired_root_can_still_revoke_and_only_revoke`,
+`tests/devices.rs::revocations_survive_every_rotation_of_a_long_chain`,
+`tests/devices.rs::device_list_over_the_real_limit_is_compromised`,
+`src/devices.rs::the_limits_have_their_documented_values`,
+`src/devices.rs::the_checks_run_in_order_account_list_chain_signature_format`,
+`tests/devices.rs::insertion_order_irrelevant`,
+`tests/devices.rs::changing_the_master_password_rotates_the_root`.
+
+## Pairing
+
+An existing device (the inviter) shows a QR code. The new device (the joiner)
+scans it. All other messages may cross a hostile network.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant I as Inviter
+    participant J as Joiner
+    I->>J: QR code: offer (address, inviter fingerprint, token, account id, expiry)
+    J->>I: JoinRequest (joiner public keys, name, HMAC with token)
+    Note over I: check expiry, name, keys, MAC, then encapsulate and sign
+    I->>J: PairingChallenge (inviter public keys, KEM ciphertext, signature)
+    Note over J: check fingerprint and signature, then decapsulate
+    I-->>U: shows six digits and the device name
+    J-->>U: shows six digits
+    U->>I: compares, confirms, types the master password
+    Note over I: sign the Add with the root, seal the Welcome
+    U->>J: confirms the code
+    I->>J: Welcome (bundle, account key, list id, pinned root, device operations)
+    U->>J: types the master password
+    Note over J: open, check, rebuild the device list
+```
+
+The offer is `sanctum://pair?d=<base64url(JSON)>`, format version 2, at most
+4096 bytes, valid for 300,000 ms (5 minutes), expiry included.
+
+```text
+transcript = SHA-256(JSON(offer) || JSON(joiner_public) || name_len || name || JSON(inviter_public))
+k          = hybrid key exchange to the joiner, context = transcript
+signature  = inviter signs "sanctum/v2/pair/challenge" || transcript || x25519_eph || mlkem_ct
+sas        = u32be(first 4 bytes of HKDF(k, "sanctum/v2/pair/sas")) mod 1000000, six digits
+welcome    = seal(HKDF(k, "sanctum/v2/pair/welcome"), JSON(content), aad = transcript)
+```
+
+What each side relies on:
+
+- The inviter accepts a request because its MAC shows the sender saw the QR
+  code. Other people may have seen it too.
+- The joiner accepts a challenge because the inviter's keys match the
+  fingerprint in the QR code and the signature covers this exact request.
+- The joiner accepts the Welcome only if the master password typed on it
+  unlocks the delivered bundle to the delivered account key **and** derives the
+  delivered pinned root, and the rebuilt device list authorizes both devices.
+  The bundle's KDF parameters are bounds-checked first.
+
+The joiner's device name is 1 to 64 characters. Control characters,
+bidirectional controls, most invisible characters and line separators are
+refused.
+
+Each state is consumed by its next step, so an offer is used once, even by a
+request that fails. A mistyped password on the joiner also ends the pairing.
+
+### What the user has to do
+
+1. **Show the QR code only to the new device.** Anyone who reads it can send a
+   request until it is used or expires.
+2. **Confirm on the inviter only when the new device in your hands shows the
+   same six digits.** If it shows nothing or other digits, do not confirm. This
+   is what stops somebody who saw the QR code and raced you. The core cannot
+   do the comparison, and the application must not skip it or blur it.
+3. Check the device name shown by the inviter.
+4. Type the master password on the new device only during a pairing you
+   started yourself.
+
+The six digits are not a secret and not an authenticator on their own. They
+only tell two sessions apart.
+
+The messages other than the Welcome are not encrypted: device public keys and
+names are visible on the network. The join request and challenge do not reveal
+the token or any secret.
+
+Tests: `tests/pairing.rs::full_pairing_happy_path`,
+`tests/pairing.rs::every_field_of_the_offer_is_in_the_transcript`,
+`tests/pairing.rs::substituted_inviter_rejected`,
+`tests/pairing.rs::a_challenge_for_another_request_is_rejected`,
+`tests/pairing.rs::a_tampered_key_exchange_is_rejected_before_any_code_is_shown`,
+`tests/pairing.rs::offer_is_single_use`,
+`tests/pairing.rs::expired_offer_rejected`,
+`tests/pairing.rs::renamed_joiner_detected`,
+`tests/pairing.rs::bad_names_are_refused_on_both_sides`,
+`tests/pairing.rs::the_sas_is_the_documented_one_for_many_sessions`,
+`tests/pairing.rs::a_welcome_in_the_documented_format_is_accepted`,
+`tests/pairing.rs::a_wrong_password_is_wrong_password`,
+`tests/pairing.rs::a_welcome_with_the_users_bundle_but_another_key_or_root_is_a_mismatch`,
+`tests/pairing.rs::the_bundles_kdf_parameters_are_checked_before_deriving_anything`.
+
+## Recovery
+
+`add_recovery_key` draws 32 random bytes and returns them once, as 52 Crockford
+base32 characters in 13 groups of 4. The account key is sealed a second time
+under HKDF(code bytes, `sanctum/v2/recovery`). The code has 256 bits of
+entropy, so no Argon2id is applied to it.
+
+`recover` takes the code and a new password. It keeps the account key and the
+recovery code, and draws a new salt. Because the salt changes, the device-list
+root changes, and no old root can sign the hand-over: **the device list is not
+carried over**. Start a new one and pair the devices again.
+
+Calling `add_recovery_key` again replaces the code in the bundle. An older
+bundle still opens with the older code. `change_password` keeps the code valid.
+`rotate_account_key` removes it; issue a new one.
+
+Whoever has the code and the bundle has the account key.
+
+Tests: `src/account.rs::code_known_answers`,
+`src/account.rs::code_decoding_is_strict`,
+`tests/account.rs::recover_sets_new_password`,
+`tests/account.rs::recovery_wrap_is_bound_to_account_id`,
+`tests/account.rs::change_password_keeps_recovery_key_valid`,
+`tests/account.rs::rotate_clears_recovery_key`,
+`tests/devices.rs::recovery_starts_a_new_device_list`.
+
+## Breached-password lookup (HIBP)
+
+The core does the two offline halves. `hibp_prefix_suffix` returns the first 5
+hex characters of the password's SHA-1 and the other 35. The **caller**
+requests `https://api.pwnedpasswords.com/range/{prefix}`, and should send
+`Add-Padding: true`. `hibp_count` then searches the response locally.
+
+Only the prefix leaves the device. The service still learns it, along with the
+caller's IP address and the time. The suffix is secret: never send or log it.
+`hibp_count` returns an error, not zero, on a body with no valid row. It cannot
+detect a response cut short after a valid row, so the caller must check that the
+request succeeded. SHA-1 is used only because the protocol requires it.
+
+The core has no on/off setting; that belongs to the application.
+
+Tests: `tests/generator.rs::hibp_prefix_of_password_is_5baa6`,
+`tests/generator.rs::hibp_count_parses_and_ignores_padding_zero_rows`,
+`tests/generator.rs::hibp_count_rejects_a_body_without_any_valid_row`.
+
+## WASM bindings and their limits
+
+The bindings export: create and unlock an account, read the bundle, encrypt and
+decrypt an item, lock, password and passphrase generation and scoring, the two
+HIBP functions, the imports, and reading a pairing link.
+
+They do **not** export password change, recovery, account key rotation,
+tombstones, merge, the device list or the pairing steps.
+
+No exported function returns the account key, auth key, an item key, a sub-key
+or a device seed. `lock()` and `free()` wipe the keys. After each call that
+handles a secret, 64 KiB of the WASM stack is overwritten.
+
+| Input | Largest accepted |
+|---|---|
+| Password | 64 KiB |
+| Bundle, KDF parameters, options, timestamps, pairing link | 4 KiB |
+| Item JSON | 16 MiB |
+| Encrypted item JSON | 32 MiB |
+| HIBP response body | 16 MiB |
+| Import file | 64 MiB |
+
+- Unlocking and importing block the thread. Run them in a Worker. Hostile
+  inputs have been measured at 8 to 52 seconds.
+- A trap (a `RuntimeError` with no `code`, for example out of memory) leaves
+  the instance unusable, and `lock()` cannot run. Discard the instance.
+- WASM memory never shrinks.
+- JavaScript strings and arrays (passwords, decrypted items, generated
+  passwords, import files) cannot be reliably erased.
+
+Cross-target behaviour and the memory search for keys after `lock()` are in
+`crates/wasm/tests/parity.mjs`, a Node script that needs a `wasm-pack` build
+with `--features test-vectors`; `cargo test` does not run it. The native side
+of its vectors is checked here.
+
+Tests: `tests/vectors.rs::committed_vectors_are_up_to_date`.
+
+## Known limits
+
+- **No independent audit.**
+- **A server sees metadata:** the number of items and their ids, blob sizes,
+  `hlc` and `prev_hlc` (wall-clock time, counter, device id), which items are
+  deleted, the account id, salt and KDF parameters, and whether a recovery wrap
+  exists. The device list is signed, **not encrypted**: device names, device
+  public keys and root public keys are readable.
+- **A relay can withhold** updates, including revocations, and can serve old
+  data. A device that has not received a revocation still trusts the revoked
+  device. A new device cannot tell that history is missing.
+- **A rolled-back bundle** brings back an earlier password or recovery code,
+  because the bundle is not signed.
+- **A compromised unlocked device exposes the vault.** It can read everything,
+  and can write records that others accept.
+- **Old password plus old bundle** still opens the account key of that time.
+  Changing the password does not change the account key. Rotate the account
+  key to protect data written afterwards. Data already copied stays exposed.
+- **History is sealed under the old key after a rotation.** The core rewrites
+  only the versions the caller passes to `reencrypt_item`. The caller has to
+  decide whether to drop or re-encrypt the history.
+- **Memory wiping is best effort.** Keys and plaintext buffers that the core
+  owns are wiped. `serde_json`, the CSV and XML parsers, and by-value copies in
+  dependencies can leave unwiped copies. The operating system may swap or dump
+  memory. The JavaScript copies cannot be wiped.
+- **Post-quantum crates are pre-1.0** (`ml-kem` 0.3, `ml-dsa` 0.1), and both
+  state that they have never been independently audited. The hybrid design
+  keeps the classical algorithm in place if one of them fails.
+- **The KEM combiner is custom.**
+- **Older software refuses newer items** that have fields it does not know.
+- **Conflict detection can miss a concurrent edit**, and history holds 20
+  versions.
+- **Password strength** is a simple heuristic, not an entropy estimate.
+
+Tests: `tests/account.rs::change_password_keeps_account_key_and_old_password_fails`,
+`tests/vault.rs::reencrypt_then_decrypt_with_new_key`,
+`tests/vault.rs::unknown_item_fields_are_refused`,
+`tests/generator.rs::score_matches_v1_examples`.
