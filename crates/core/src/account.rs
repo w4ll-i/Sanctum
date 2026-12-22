@@ -97,8 +97,10 @@
 //! returns.
 //!
 //! They also take the current master password, and open the password wrap with it
-//! before anything else: whoever altered an authenticated field of the bundle
-//! gets [`CoreError::WrongPassword`], not a new bundle that builds on it.
+//! before they use the generation or seal anything. An altered bundle therefore
+//! never leads to a new bundle that builds on it: an altered account key
+//! identifier gives [`CoreError::Malformed`] (it no longer matches `acc`), any
+//! other altered authenticated field gives [`CoreError::WrongPassword`].
 
 use std::cmp::Ordering;
 

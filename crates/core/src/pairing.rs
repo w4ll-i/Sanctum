@@ -603,6 +603,12 @@ impl InviterAwaitingConfirm {
     /// otherwise its current root is not the one the new password derives, and
     /// the joiner refuses the Welcome.
     ///
+    /// Fetch the latest bundle and operations before pairing. An inviter that
+    /// missed an account key rotation hands over the old key, and the joiner
+    /// cannot tell from the Welcome alone: before it writes anything, it should
+    /// compare its bundle with the one of the server
+    /// ([`compare_bundles`](crate::account::compare_bundles)).
+    ///
     /// Nothing is changed unless the Welcome is made, except when the joiner is
     /// revoked (see Errors); `clock` may have moved on in any case.
     ///

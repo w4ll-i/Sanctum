@@ -122,7 +122,9 @@ value is 2^53 - 1, which a JavaScript number holds exactly. A value outside 1 to
 2^53 - 1 is `Malformed`, and so is an operation on a bundle that is at the
 maximum. Each of these operations except `recover` takes the current password
 and opens the password wrap **before** it reads the generation, so a bundle whose
-authenticated fields were altered gives `WrongPassword`, not a new bundle.
+authenticated fields were altered never leads to a new bundle: an altered
+`account_key_id` gives `Malformed`, because it no longer matches the unlocked
+account, and any other altered field gives `WrongPassword`.
 `add_recovery_key` needs the password for a second reason: a new generation means
 that the password wrap has to be sealed again. For `recover`, see
 [Recovery](#recovery).
