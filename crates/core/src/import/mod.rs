@@ -6,23 +6,31 @@
 //! `created_ms == updated_ms == now_ms`. Folders are returned among the items,
 //! as [`ItemKind::Folder`].
 //!
-//! Warnings name row or item numbers and column or field names, never values.
+//! Nothing the model can hold is dropped or altered without a warning. Warnings
+//! name row or item numbers, column or field names and counts, never values.
+//!
+//! Not imported, without a warning: creation and modification times, internal
+//! ids, icons, colours, KeePass plugin data and expiry dates, and Firefox's
+//! `formActionOrigin`. Line endings in notes become `\n`.
+//!
+//! Not confirmed against upstream sources, so check an import from these: the
+//! literal 1Password CSV header strings and its quote escaping, and how the
+//! Bitwarden CSV encodes several URLs or custom fields in one cell.
 //!
 //! Wiping is best effort, as described in [`crate::vault::model`]: the CSV, XML
 //! and JSON parsers keep internal copies that are freed without being zeroed,
 //! and the caller still owns `data`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
-use serde_json::{Map, Value};
 use uuid::Uuid;
-use zeroize::Zeroize;
 
-use crate::vault::{CustomField, FolderData, Item, ItemKind};
+use crate::vault::{CustomField, FolderData, Item, ItemKind, PasswordHistoryEntry};
 use crate::CoreError;
 
 mod bitwarden;
 mod csv_formats;
+mod json;
 mod keepass;
 mod sanctum_v1;
 
@@ -30,6 +38,10 @@ mod sanctum_v1;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Most items (folders included) one import can produce.
 pub const MAX_ITEMS: usize = 100_000;
+/// Most URLs, custom fields or old passwords in one item.
+const MAX_PER_ITEM: usize = 256;
+/// Most URLs, custom fields or old passwords in a whole import.
+const MAX_NESTED_TOTAL: usize = 500_000;
 /// Deepest accepted folder path, and XML element nesting.
 const MAX_DEPTH: usize = 64;
 /// Warnings kept; the rest is only counted.
@@ -131,6 +143,10 @@ fn too_many_items() -> CoreError {
     CoreError::Malformed("import file holds too many items".into())
 }
 
+fn too_large_item() -> CoreError {
+    CoreError::Malformed("import file holds too many URLs, fields or old passwords".into())
+}
+
 /// Position and category only: `serde_json`'s own message can quote the input.
 fn json_error(error: &serde_json::Error) -> CoreError {
     import_error(format!(
@@ -153,6 +169,7 @@ struct NewItem {
     favorite: bool,
     notes: String,
     custom_fields: Vec<CustomField>,
+    history: Vec<PasswordHistoryEntry>,
 }
 
 impl NewItem {
@@ -164,6 +181,7 @@ impl NewItem {
             favorite: false,
             notes: String::new(),
             custom_fields: Vec::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -175,7 +193,10 @@ struct Builder {
     folders: HashMap<(Option<Uuid>, String), Uuid>,
     warnings: Vec<String>,
     suppressed: usize,
-    unknown_fields: HashSet<String>,
+    /// Counted warnings: what happened, and how many times.
+    tallies: BTreeMap<String, usize>,
+    /// URLs, custom fields and old passwords so far.
+    nested: [usize; 3],
 }
 
 impl Builder {
@@ -186,13 +207,25 @@ impl Builder {
             folders: HashMap::new(),
             warnings: Vec::new(),
             suppressed: 0,
-            unknown_fields: HashSet::new(),
+            tallies: BTreeMap::new(),
+            nested: [0; 3],
         }
     }
 
     fn add(&mut self, new: NewItem) -> Result<Uuid, CoreError> {
         if self.items.len() >= MAX_ITEMS {
             return Err(too_many_items());
+        }
+        let uris = match &new.kind {
+            ItemKind::Login(login) => login.uris.len(),
+            _ => 0,
+        };
+        let sizes = [uris, new.custom_fields.len(), new.history.len()];
+        for (total, size) in self.nested.iter_mut().zip(sizes) {
+            *total += size;
+            if size > MAX_PER_ITEM || *total > MAX_NESTED_TOTAL {
+                return Err(too_large_item());
+            }
         }
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)
@@ -207,7 +240,7 @@ impl Builder {
             icon: None,
             notes: new.notes,
             custom_fields: new.custom_fields,
-            password_history: Vec::new(),
+            password_history: new.history,
             created_ms: self.now_ms,
             updated_ms: self.now_ms,
         });
@@ -246,12 +279,9 @@ impl Builder {
         }
     }
 
-    /// Warns once per field name.
-    fn unknown_field(&mut self, name: &str) {
-        let name = shorten(name);
-        if self.unknown_fields.len() < MAX_WARNINGS && self.unknown_fields.insert(name.clone()) {
-            self.warn(format!("unknown field {name:?} ignored"));
-        }
+    /// Adds `count` to the warning `what`, reported once with its total.
+    fn tally(&mut self, what: impl Into<String>, count: usize) {
+        *self.tallies.entry(what.into()).or_default() += count;
     }
 
     fn finish(mut self) -> ImportResult {
@@ -262,6 +292,10 @@ impl Builder {
             let more = self.suppressed;
             self.warnings
                 .push(format!("{more} more warnings not shown"));
+        }
+        // Counted warnings are few (bounded names) and never suppressed.
+        for (what, count) in std::mem::take(&mut self.tallies) {
+            self.warnings.push(format!("{what} (count: {count})"));
         }
         ImportResult {
             items: self.items,
@@ -299,62 +333,80 @@ fn host(url: &str) -> &str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Lenient JSON access. Strings are moved out, not copied.
-// ---------------------------------------------------------------------------
-
-/// Removes `key` and returns it as text; empty if absent or not a scalar.
-fn take_text(map: &mut Map<String, Value>, key: &str) -> String {
-    match map.remove(key) {
-        Some(Value::String(text)) => text,
-        Some(Value::Number(number)) => number.to_string(),
-        Some(Value::Bool(flag)) => flag.to_string(),
-        Some(mut other) => {
-            wipe(&mut other);
-            String::new()
+/// `YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]` as Unix-epoch milliseconds.
+fn parse_time(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let number = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut rest = text.get(19..)?;
+    let mut millis = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        for (index, byte) in fraction.bytes().take(digits.min(3)).enumerate() {
+            millis += i64::from(byte - b'0') * [100, 10, 1][index];
         }
-        None => String::new(),
+        rest = &fraction[digits..];
+    }
+    let offset_minutes = match rest.as_bytes() {
+        [] | [b'Z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let digit = |b: &u8| b.is_ascii_digit().then(|| i64::from(b - b'0'));
+            let minutes = (digit(h1)? * 10 + digit(h2)?) * 60 + digit(m1)? * 10 + digit(m2)?;
+            if *sign == b'+' {
+                minutes
+            } else {
+                -minutes
+            }
+        }
+        _ => return None,
+    };
+    // Days since 1970-01-01 in the proleptic Gregorian calendar.
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour * 3600 + (minute - offset_minutes) * 60 + second;
+    u64::try_from(seconds * 1000 + millis).ok()
+}
+
+/// An old password. Without a readable date it is kept, dated 0.
+fn old_password(password: String, time: Option<u64>, vault: &mut Builder) -> PasswordHistoryEntry {
+    if time.is_none() {
+        vault.tally("old passwords without a readable date", 1);
+    }
+    PasswordHistoryEntry {
+        password,
+        changed_ms: time.unwrap_or(0),
     }
 }
 
-fn take_object(map: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
-    match map.remove(key) {
-        Some(Value::Object(object)) => object,
-        Some(mut other) => {
-            wipe(&mut other);
-            Map::new()
-        }
-        None => Map::new(),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::parse_time;
 
-fn take_array(map: &mut Map<String, Value>, key: &str) -> Vec<Value> {
-    match map.remove(key) {
-        Some(Value::Array(array)) => array,
-        Some(mut other) => {
-            wipe(&mut other);
-            Vec::new()
-        }
-        None => Vec::new(),
-    }
-}
-
-/// Zeroes every string left in `value`.
-fn wipe(value: &mut Value) {
-    match value {
-        Value::String(text) => text.zeroize(),
-        Value::Array(array) => array.iter_mut().for_each(wipe),
-        Value::Object(object) => object.values_mut().for_each(wipe),
-        _ => {}
-    }
-}
-
-/// Reports the fields nobody took, then wipes them.
-fn drain_unknown(mut map: Map<String, Value>, known: &[&str], vault: &mut Builder) {
-    for (key, value) in &mut map {
-        if !known.contains(&key.as_str()) {
-            vault.unknown_field(key);
-        }
-        wipe(value);
+    #[test]
+    fn times() {
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_time("2024-03-01T12:30:45.5Z"),
+            Some(1_709_296_245_500)
+        );
+        assert_eq!(
+            parse_time("2024-03-01T13:30:45+01:00"),
+            Some(1_709_296_245_000)
+        );
+        assert_eq!(parse_time("yesterday"), None);
+        assert_eq!(parse_time("2024-13-01T00:00:00Z"), None);
     }
 }

@@ -16,9 +16,11 @@
 				<String><Key>Title</Key><Value>GitHub</Value></String>
 				<String><Key>URL</Key><Value>https://github.com/login</Value></String>
 				<String><Key>UserName</Key><Value>octocat@example.com</Value></String>
+				<Times><LastModificationTime>2024-03-01T12:00:00Z</LastModificationTime></Times>
 				<String><Key>otp</Key><Value ProtectInMemory="True">otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP</Value></String>
 				<History>
 					<Entry>
+						<Times><LastModificationTime>2023-01-01T00:00:00Z</LastModificationTime></Times>
 						<String><Key>Title</Key><Value>GitHub (old)</Value></String>
 						<String><Key>Password</Key><Value>old-password</Value></String>
 					</Entry>

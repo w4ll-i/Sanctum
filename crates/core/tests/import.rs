@@ -19,6 +19,7 @@ const FIREFOX_CSV: &[u8] = include_bytes!("fixtures/import/firefox.csv");
 const ONEPASSWORD_CSV: &[u8] = include_bytes!("fixtures/import/onepassword.csv");
 const KEEPASS_XML: &[u8] = include_bytes!("fixtures/import/keepass.xml");
 const KEEPASS_CSV: &[u8] = include_bytes!("fixtures/import/keepass.csv");
+const KEEPASS1_CSV: &[u8] = include_bytes!("fixtures/import/keepass1.csv");
 const V1_EXPORT: &[u8] = include_bytes!("fixtures/import/sanctum-v1-export.json");
 
 const TOTP: &str = "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP";
@@ -212,18 +213,19 @@ fn each_format_imports_expected_items() {
 fn clean_fixtures_produce_no_warnings() {
     for (format, data) in [
         (ImportFormat::BitwardenJson, BITWARDEN_JSON),
-        (ImportFormat::BitwardenCsv, BITWARDEN_CSV),
         (ImportFormat::ChromeCsv, CHROME_CSV),
         (ImportFormat::FirefoxCsv, FIREFOX_CSV),
         (ImportFormat::OnePasswordCsv, ONEPASSWORD_CSV),
         (ImportFormat::KeePassCsv, KEEPASS_CSV),
     ] {
-        assert_eq!(
-            run(format, data).warnings,
-            Vec::<String>::new(),
-            "{format:?}"
-        );
+        let warnings = run(format, data).warnings;
+        // The 1Password fixture has one tagged row, kept as a custom field.
+        assert_eq!(warnings, Vec::<String>::new(), "{format:?}");
     }
+    // Bitwarden's CSV does not say which custom fields are hidden.
+    let warnings = run(ImportFormat::BitwardenCsv, BITWARDEN_CSV).warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("hidden") && warnings[0].contains("count: 1"));
 }
 
 #[test]
@@ -329,7 +331,9 @@ fn bitwarden_card_identity_note_and_unknown_type() {
                 "city": "Paris", "postalCode": "75002", "country": "FR",
                 "ssn": "SSN-SECRET", "company": "Acme" } },
             { "type": 2, "name": "Note", "notes": "text", "secureNote": { "type": 0 } },
-            { "type": 5, "name": "Key", "notes": "ssh", "sshKey": { "privateKey": "PRIVATE" } }
+            { "type": 5, "name": "Key", "notes": "ssh", "sshKey": {
+                "privateKey": "PRIVATE", "publicKey": "PUBLIC", "keyFingerprint": "FP" } },
+            { "type": 9, "name": "Bank", "notes": "n", "bankAccount": { "iban": "IBAN-SECRET" } }
         ]
     });
     let result = run(ImportFormat::BitwardenJson, data.to_string().as_bytes());
@@ -366,12 +370,19 @@ fn bitwarden_card_identity_note_and_unknown_type() {
 
     assert_eq!(find(&result, "Note").kind, ItemKind::SecureNote);
     assert_eq!(find(&result, "Key").kind, ItemKind::SecureNote);
-    assert!(
-        result.warnings.iter().any(|w| w.contains("type 5")),
-        "{:?}",
-        result.warnings
+    let key = find(&result, "Key");
+    assert_eq!(
+        fields(key),
+        [
+            ("SSH private key", "PRIVATE", true),
+            ("SSH public key", "PUBLIC", true),
+            ("SSH key fingerprint", "FP", true)
+        ]
     );
-    assert!(result.warnings.iter().all(|w| !w.contains("PRIVATE")));
+    assert_eq!(find(&result, "Bank").kind, ItemKind::SecureNote);
+    assert_warns(&result, "type 9", 0);
+    assert_warns(&result, "bankAccount", 1);
+    assert_no_secret(&result, &["PRIVATE", "IBAN-SECRET"]);
 }
 
 #[test]
@@ -476,8 +487,13 @@ fn keepass_nested_groups() {
     );
     // History entries and deleted entries are not items.
     assert_eq!(result.items.len(), 6);
-    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
-    assert!(result.warnings[0].to_lowercase().contains("recycle bin"));
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    assert_warns(&result, "recycle bin", 1);
+    assert_warns(&result, "older versions", 1);
+    assert_eq!(
+        history(find(&result, "GitHub")),
+        [("old-password", 1_709_294_400_000)]
+    );
 }
 
 fn keepass(body: &str) -> Vec<u8> {
@@ -572,6 +588,308 @@ fn the_number_of_warnings_is_capped() {
     data.extend_from_slice(",\n".repeat(5_000).as_bytes());
     let result = run(ImportFormat::ChromeCsv, &data);
     assert!(result.warnings.len() <= 101, "{}", result.warnings.len());
+}
+
+// ---------------------------------------------------------------------------
+// Nothing is lost or altered silently
+// ---------------------------------------------------------------------------
+
+/// A warning containing `text`, with that count (0: the warning is not counted).
+fn assert_warns(result: &ImportResult, text: &str, count: usize) {
+    let suffix = format!("(count: {count})");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains(text) && (count == 0 || w.ends_with(&suffix))),
+        "no warning {text:?} x{count} in {:?}",
+        result.warnings
+    );
+}
+
+fn assert_no_secret(result: &ImportResult, secrets: &[&str]) {
+    for warning in &result.warnings {
+        assert!(secrets.iter().all(|s| !warning.contains(s)), "{warning}");
+    }
+}
+
+fn fields(item: &Item) -> Vec<(&str, &str, bool)> {
+    item.custom_fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.value.as_str(), f.hidden))
+        .collect()
+}
+
+fn history(item: &Item) -> Vec<(&str, u64)> {
+    item.password_history
+        .iter()
+        .map(|h| (h.password.as_str(), h.changed_ms))
+        .collect()
+}
+
+fn run_str(format: ImportFormat, data: &str) -> ImportResult {
+    run(format, data.as_bytes())
+}
+
+#[test]
+fn keepass_1_csv_uses_backslash_escapes() {
+    let result = run(ImportFormat::KeePassCsv, KEEPASS1_CSV);
+    assert_eq!(result.warnings, Vec::<String>::new());
+    let quotes = find(&result, "Quotes");
+    assert_eq!(login(quotes).password, "pa\"ss\\word");
+    assert_eq!(login(quotes).uris, ["https://one.example"]);
+    assert_eq!(quotes.notes, "say \"hi\"\nand \\ bye");
+    assert_eq!(login(find(&result, "Trailing")).password, "ends\"");
+    assert_eq!(login(find(&result, "Plain, comma")).password, "x\",y");
+}
+
+#[test]
+fn keepassxc_root_group_is_not_a_folder() {
+    let result = run(ImportFormat::KeePassCsv, KEEPASS_CSV);
+    assert_eq!(find(&result, "GitHub").folder_id, None);
+    assert!(result.items.iter().all(|i| i.name != "Root"));
+}
+
+#[test]
+fn bitwarden_password_history_is_kept() {
+    let result = run_str(
+        ImportFormat::BitwardenJson,
+        r#"{"items":[{"type":1,"name":"a","login":{"password":"new"},"passwordHistory":[
+            {"password":"newer-old","lastUsedDate":"2024-03-01T12:00:00.000Z"},
+            {"password":"older","lastUsedDate":"2023-01-01T00:00:00.000Z"},
+            {"password":"undated"}]}]}"#,
+    );
+    assert_eq!(
+        history(find(&result, "a")),
+        [
+            ("undated", 0),
+            ("older", 1_672_531_200_000),
+            ("newer-old", 1_709_294_400_000)
+        ]
+    );
+    assert_warns(&result, "without a readable date", 1);
+    assert_no_secret(&result, &["undated", "older"]);
+}
+
+#[test]
+fn keepass_history_dates_each_password_by_its_replacement() {
+    let version = |password: &str, year: u32| {
+        format!(
+            "<Times><LastModificationTime>{year}-01-01T00:00:00Z</LastModificationTime></Times>\
+             <String><Key>Password</Key><Value>{password}</Value></String>"
+        )
+    };
+    let data = keepass(&format!(
+        "<Entry>{}<History><Entry>{}</Entry><Entry>{}</Entry><Entry>{}</Entry></History></Entry>",
+        version("third", 2024),
+        version("first", 2020),
+        version("second", 2021),
+        version("second", 2022),
+    ));
+    let result = run(ImportFormat::KeePassXml, &data);
+    let item = &result.items[0];
+    assert_eq!(login(item).password, "third");
+    // 2021-01-01 and 2024-01-01.
+    assert_eq!(
+        history(item),
+        [("first", 1_609_459_200_000), ("second", 1_704_067_200_000)]
+    );
+}
+
+#[test]
+fn csv_duplicate_and_alias_columns_are_not_dropped() {
+    let result = run_str(
+        ImportFormat::OnePasswordCsv,
+        "title,url,website,username,password,notes,notesPlain,password\n\
+         T,https://a.example,https://b.example,u,p,n,lost-note,lost-password\n\
+         U,,https://c.example,u,p,,,\n",
+    );
+    assert_eq!(
+        login(find(&result, "T")).uris,
+        ["https://a.example", "https://b.example"]
+    );
+    assert_eq!(login(find(&result, "U")).uris, ["https://c.example"]);
+    assert_warns(&result, "\"notesplain\"", 1);
+    assert_warns(&result, "\"password\"", 1);
+    assert_no_secret(&result, &["lost-note", "lost-password"]);
+}
+
+#[test]
+fn onepassword_tags_archived_and_ambiguous_quotes() {
+    let result = run_str(
+        ImportFormat::OnePasswordCsv,
+        "Title,Website,Username,Password,One-time password,Favorite status,Archived status,Tags,Notes\n\
+         T,https://a.example,u,p,,true,true,\"bank,pro\",\"a \\\"\"b\"\n",
+    );
+    let item = find(&result, "T");
+    assert!(item.favorite);
+    assert_eq!(fields(item), [("Tags", "bank,pro", false)]);
+    assert_eq!(item.notes, "a \\\"b");
+    assert_warns(&result, "archived", 1);
+    assert_warns(&result, "backslash before a quote", 1);
+}
+
+#[test]
+fn keepass_tags_override_url_and_group_notes_are_kept() {
+    let data = keepass(
+        "<Notes>root note</Notes><Group><Name/><Notes>group note</Notes></Group>\
+         <Entry><Tags>bank;pro</Tags><OverrideURL>cmd://x</OverrideURL>\
+         <AutoType><Association/></AutoType>\
+         <String><Key>Title</Key><Value>e</Value></String>\
+         <String><Key>Password</Key><Value>one</Value></String>\
+         <String><Key>Password</Key><Value>two</Value></String></Entry>",
+    );
+    let result = run(ImportFormat::KeePassXml, &data);
+    let group = result
+        .items
+        .iter()
+        .find(|i| matches!(i.kind, ItemKind::Folder(_)))
+        .unwrap();
+    assert_eq!(
+        (group.name.as_str(), group.notes.as_str()),
+        ("Unnamed group", "group note")
+    );
+    assert_eq!(
+        fields(find(&result, "e")),
+        [
+            ("Password", "two", true),
+            ("Tags", "bank;pro", false),
+            ("Override URL", "cmd://x", false)
+        ]
+    );
+    assert_warns(&result, "root group", 1);
+    assert_warns(&result, "auto-type", 1);
+}
+
+#[test]
+fn wrong_typed_json_values_are_reported() {
+    let result = run_str(
+        ImportFormat::BitwardenJson,
+        r#"{"folders":[7],"items":[5,{"type":1,"name":"a","notes":{"secret":"X1"},
+            "fields":["X2"],"login":{"uris":"X3","username":["X4"],"password":"p"}}]}"#,
+    );
+    assert_eq!(result.items.len(), 1);
+    assert_warns(&result, "unexpected type", 6);
+    assert_no_secret(&result, &["X1", "X2", "X3", "X4"]);
+}
+
+#[test]
+fn bitwarden_flags_and_unused_data_are_reported() {
+    let result = run_str(
+        ImportFormat::BitwardenJson,
+        r#"{"items":[{"type":2,"name":"a","reprompt":1,"collectionIds":["c"],
+            "deletedDate":"2024-01-01T00:00:00Z","login":{"password":"X1"},
+            "fields":[{"name":"l","type":3,"linkedId":100}]},
+            {"type":1,"name":"b","login":{"uris":[{"uri":"https://a","match":1}]}}]}"#,
+    );
+    for text in [
+        "re-prompt",
+        "collections",
+        "trash",
+        "do not fit",
+        "link",
+        "matching rules",
+    ] {
+        assert_warns(&result, text, 1);
+    }
+    assert_no_secret(&result, &["X1"]);
+}
+
+#[test]
+fn bitwarden_csv_urls_and_custom_fields() {
+    let result = run_str(
+        ImportFormat::BitwardenCsv,
+        "name,login_uri,fields\nx,\"a.com,b.com\",\"k: l1\nhttps://z\"\n\
+         y,\"https://a.com,https://b.com/?q=1,2\",\n",
+    );
+    assert_eq!(login(find(&result, "x")).uris, ["a.com,b.com"]);
+    assert_eq!(fields(find(&result, "x")), [("k", "l1\nhttps://z", true)]);
+    assert_eq!(
+        login(find(&result, "y")).uris,
+        ["https://a.com", "https://b.com/?q=1,2"]
+    );
+    assert_warns(&result, "comma", 2);
+    assert_warns(&result, "hidden", 1);
+}
+
+#[test]
+fn an_unterminated_quote_is_an_error() {
+    for (format, data) in [
+        (ImportFormat::ChromeCsv, "name,password\nA,\"oops\nB,p2\n"),
+        (ImportFormat::ChromeCsv, "name,\"password\nA,p\n"),
+        (
+            ImportFormat::KeePassCsv,
+            "Account,Login Name,Password,Web Site,Comments\nA,u,\"x\\\"\n",
+        ),
+    ] {
+        let error = import(format, data.as_bytes(), NOW).unwrap_err();
+        assert!(matches!(error, CoreError::Import(_)), "{data:?}: {error}");
+    }
+}
+
+#[test]
+fn nested_work_is_bounded() {
+    let too_big = |format, data: String| {
+        let outcome = import(format, data.as_bytes(), NOW);
+        assert!(
+            matches!(outcome, Err(CoreError::Malformed(_))),
+            "{:?}",
+            outcome.map(|r| r.warnings)
+        );
+    };
+    let list = |element: &str, n: usize| vec![element; n].join(",");
+    let item = |body: String| format!("{{\"items\":[{{\"type\":1,{body}}}]}}");
+
+    too_big(
+        ImportFormat::BitwardenJson,
+        item(format!("\"fields\":[{}]", list("{}", 257))),
+    );
+    too_big(
+        ImportFormat::BitwardenJson,
+        item(format!("\"login\":{{\"uris\":[{}]}}", list("{}", 257))),
+    );
+    too_big(
+        ImportFormat::BitwardenJson,
+        item(format!("\"passwordHistory\":[{}]", list("{}", 257))),
+    );
+    // The node budget, across items.
+    let fields = format!("{{\"fields\":[{}]}}", list("{\"name\":1,\"value\":1}", 256));
+    too_big(
+        ImportFormat::BitwardenJson,
+        format!("{{\"items\":[{}]}}", list(&fields, 6_000)),
+    );
+
+    let columns = ",x".repeat(256);
+    too_big(ImportFormat::ChromeCsv, format!("name{columns}\n"));
+    too_big(ImportFormat::ChromeCsv, format!("name\na{columns}\n"));
+    too_big(
+        ImportFormat::BitwardenCsv,
+        format!("name,login_uri\na,\"{}\"\n", "u\n".repeat(257)),
+    );
+    too_big(
+        ImportFormat::BitwardenCsv,
+        format!("name,fields\na,\"{}\"\n", "k: v\n".repeat(257)),
+    );
+    let strings: String = (0..257)
+        .map(|i| format!("<String><Key>k{i}</Key><Value>v</Value></String>"))
+        .collect();
+    too_big(
+        ImportFormat::KeePassXml,
+        String::from_utf8(keepass(&format!("<Entry>{strings}</Entry>"))).unwrap(),
+    );
+}
+
+#[test]
+fn unknown_json_values_are_not_retained_and_names_are_capped() {
+    let unknown: Vec<String> = (0..1_000).map(|i| format!("\"k{i}\":1")).collect();
+    let data = format!(
+        "{{\"big\":[{}],\"items\":[{{\"type\":2,\"name\":\"a\",{}}}]}}",
+        vec!["[]"; 100_000].join(","),
+        unknown.join(",")
+    );
+    let result = run_str(ImportFormat::BitwardenJson, &data);
+    assert!(result.warnings.len() <= 102, "{}", result.warnings.len());
+    assert_warns(&result, "(others)", 901);
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +1108,7 @@ proptest! {
             (ImportFormat::BitwardenJson, BITWARDEN_JSON),
             (ImportFormat::BitwardenCsv, BITWARDEN_CSV),
             (ImportFormat::KeePassXml, KEEPASS_XML),
+            (ImportFormat::KeePassCsv, KEEPASS1_CSV),
         ] {
             let mut data = fixture[..cut.index(fixture.len())].to_vec();
             data.push(noise);

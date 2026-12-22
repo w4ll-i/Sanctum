@@ -2,7 +2,9 @@
 //!
 //! Document type declarations are refused outright, so no entity can be defined
 //! and none is ever expanded beyond the five predefined ones and character
-//! references. Entry history, attachments and the recycle bin are not imported.
+//! references. From entry history, the previous passwords are kept. Attachments
+//! and the recycle bin are not imported. The root group is the database: it
+//! makes no folder.
 
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
@@ -10,10 +12,13 @@ use quick_xml::reader::Reader;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::vault::{CustomField, ItemKind, LoginData};
+use crate::vault::{CustomField, ItemKind, LoginData, PasswordHistoryEntry};
 use crate::CoreError;
 
-use super::{import_error, item_name, Builder, NewItem, MAX_DEPTH};
+use super::{
+    import_error, item_name, old_password, parse_time, too_large_item, Builder, NewItem, MAX_DEPTH,
+    MAX_PER_ITEM,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
@@ -29,6 +34,17 @@ enum Tag {
     Key,
     Value,
     Binary,
+    GroupNotes,
+    GroupTags,
+    Tags,
+    OverrideUrl,
+    Times,
+    Modified,
+    History,
+    OldEntry,
+    AutoType,
+    DefaultSequence,
+    Association,
     Other,
 }
 
@@ -43,7 +59,18 @@ impl Tag {
             (Some(Tag::Group), "Name") => Tag::GroupName,
             (Some(Tag::Group), "UUID") => Tag::GroupUuid,
             (Some(Tag::Group), "Entry") => Tag::Entry,
-            (Some(Tag::Entry), "String") => Tag::EntryString,
+            (Some(Tag::Group), "Notes") => Tag::GroupNotes,
+            (Some(Tag::Group), "Tags") => Tag::GroupTags,
+            (Some(Tag::Entry | Tag::OldEntry), "String") => Tag::EntryString,
+            (Some(Tag::Entry), "Tags") => Tag::Tags,
+            (Some(Tag::Entry), "OverrideURL") => Tag::OverrideUrl,
+            (Some(Tag::Entry | Tag::OldEntry), "Times") => Tag::Times,
+            (Some(Tag::Times), "LastModificationTime") => Tag::Modified,
+            (Some(Tag::Entry), "History") => Tag::History,
+            (Some(Tag::History), "Entry") => Tag::OldEntry,
+            (Some(Tag::Entry), "AutoType") => Tag::AutoType,
+            (Some(Tag::AutoType), "DefaultSequence") => Tag::DefaultSequence,
+            (Some(Tag::AutoType), "Association") => Tag::Association,
             (Some(Tag::Entry), "Binary") => Tag::Binary,
             (Some(Tag::EntryString), "Key") => Tag::Key,
             (Some(Tag::EntryString), "Value") => Tag::Value,
@@ -54,7 +81,17 @@ impl Tag {
     fn holds_text(self) -> bool {
         matches!(
             self,
-            Tag::RecycleBinUuid | Tag::GroupName | Tag::GroupUuid | Tag::Key | Tag::Value
+            Tag::RecycleBinUuid
+                | Tag::GroupName
+                | Tag::GroupUuid
+                | Tag::GroupNotes
+                | Tag::GroupTags
+                | Tag::Tags
+                | Tag::OverrideUrl
+                | Tag::Modified
+                | Tag::DefaultSequence
+                | Tag::Key
+                | Tag::Value
         )
     }
 }
@@ -77,6 +114,14 @@ struct Entry {
     totp: Option<Zeroizing<String>>,
     custom_fields: Vec<CustomField>,
     has_attachment: bool,
+    has_auto_type: bool,
+    modified: Option<u64>,
+    /// Older versions: their password and modification time.
+    versions: Vec<(Zeroizing<String>, Option<u64>)>,
+    /// The older version being read.
+    old: (Zeroizing<String>, Option<u64>),
+    tags: String,
+    override_url: String,
 }
 
 #[derive(Default)]
@@ -99,6 +144,7 @@ struct Parser<'v> {
     text: Zeroizing<String>,
     entries: usize,
     attachments: usize,
+    auto_type: usize,
     saw_file: bool,
 }
 
@@ -116,6 +162,7 @@ pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> 
         text: Zeroizing::default(),
         entries: 0,
         attachments: 0,
+        auto_type: 0,
         saw_file: false,
     };
     loop {
@@ -154,11 +201,19 @@ pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> 
     if !parser.stack.is_empty() || !parser.saw_file {
         return Err(import_error("not a complete KeePass XML export"));
     }
-    if parser.attachments > 0 {
-        let count = parser.attachments;
-        parser
-            .vault
-            .warn(format!("attachments of {count} entries are not imported"));
+    for (what, count) in [
+        (
+            "entries whose attachments are not imported",
+            parser.attachments,
+        ),
+        (
+            "entries whose auto-type settings are not imported",
+            parser.auto_type,
+        ),
+    ] {
+        if count > 0 {
+            parser.vault.tally(what, count);
+        }
     }
     Ok(())
 }
@@ -192,6 +247,8 @@ impl Parser<'_> {
             Tag::Entry => self.entry = Entry::default(),
             Tag::EntryString => self.field = Field::default(),
             Tag::Binary => self.entry.has_attachment = true,
+            Tag::Association => self.entry.has_auto_type = true,
+            Tag::OldEntry => self.entry.old = Default::default(),
             Tag::Value => {
                 for attribute in start.attributes() {
                     let attribute =
@@ -243,22 +300,58 @@ impl Parser<'_> {
                 }
             }
             Tag::GroupName => {
-                let folder = self.groups.last().filter(|g| g.folder.is_some());
-                if let Some(item) = folder.and_then(|g| self.vault.items.get_mut(g.start)) {
-                    item.name = std::mem::take(&mut *self.text);
+                let name = std::mem::take(&mut *self.text);
+                if let Some(item) = self.folder_item().filter(|_| !name.trim().is_empty()) {
+                    item.name = name;
+                }
+            }
+            Tag::GroupNotes => {
+                let notes = std::mem::take(&mut *self.text);
+                match self.folder_item() {
+                    Some(item) => item.notes = notes,
+                    None if notes.is_empty() => {}
+                    None => self.vault.tally("notes of the root group not imported", 1),
+                }
+            }
+            Tag::GroupTags => {
+                let tags = std::mem::take(&mut *self.text);
+                if !tags.is_empty() {
+                    match self.folder_item() {
+                        Some(item) => item.custom_fields.push(visible("Tags", tags)),
+                        None => self.vault.tally("tags of the root group not imported", 1),
+                    }
+                }
+            }
+            Tag::Tags => self.entry.tags = std::mem::take(&mut *self.text),
+            Tag::OverrideUrl => self.entry.override_url = std::mem::take(&mut *self.text),
+            Tag::DefaultSequence => self.entry.has_auto_type |= !self.text.trim().is_empty(),
+            Tag::Modified => {
+                let time = parse_time(&self.text);
+                // The stack now ends with `Times`, above the entry it belongs to.
+                match self.stack.iter().rev().nth(1) {
+                    Some(Tag::OldEntry) => self.entry.old.1 = time,
+                    _ => self.entry.modified = time,
                 }
             }
             Tag::Key => self.field.key = std::mem::take(&mut *self.text),
             Tag::Value => self.field.value = std::mem::take(&mut self.text),
-            Tag::EntryString => self.end_field(),
+            Tag::EntryString => self.end_field()?,
+            Tag::OldEntry => {
+                if self.entry.versions.len() >= MAX_PER_ITEM {
+                    return Err(too_large_item());
+                }
+                let old = std::mem::take(&mut self.entry.old);
+                self.entry.versions.push(old);
+            }
             Tag::Entry => self.end_entry()?,
             Tag::Group => {
                 if let Some(group) = self.groups.pop() {
                     if group.is_recycle_bin && group.folder.is_some() {
-                        let holds_something = self.vault.items.len() > group.start + 1;
+                        let removed = self.vault.items.len() - group.start - 1;
                         self.vault.items.truncate(group.start);
-                        if holds_something {
-                            self.vault.warn("the recycle bin was not imported");
+                        if removed > 0 {
+                            self.vault
+                                .tally("items in the recycle bin not imported", removed);
                         }
                     }
                 }
@@ -268,32 +361,62 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn end_field(&mut self) {
+    /// The folder item of the group being read; `None` for the root group.
+    fn folder_item(&mut self) -> Option<&mut crate::vault::Item> {
+        let group = self.groups.last().filter(|g| g.folder.is_some())?;
+        self.vault.items.get_mut(group.start)
+    }
+
+    fn end_field(&mut self) -> Result<(), CoreError> {
         let mut field = std::mem::take(&mut self.field);
+        // In an older version only the password is kept.
+        let in_history = self.stack.last() == Some(&Tag::OldEntry);
         if field.encrypted {
             let number = self.entries + 1;
-            self.vault.warn(format!(
-                "entry {number}: field {:?} is encrypted in this file and was not imported",
-                super::shorten(&field.key)
-            ));
-            return;
+            if in_history {
+                self.vault
+                    .tally("encrypted values in entry history not imported", 1);
+            } else {
+                self.vault.warn(format!(
+                    "entry {number}: field {:?} is encrypted in this file and was not imported",
+                    super::shorten(&field.key)
+                ));
+            }
+            return Ok(());
         }
         let mut value = std::mem::take(&mut *field.value);
         let entry = &mut self.entry;
-        match field.key.as_str() {
-            "Title" => entry.title = value,
-            "UserName" => entry.username = value,
-            "Password" => *entry.password = value,
-            "URL" => entry.url = value,
-            "Notes" => *entry.notes = value,
-            "otp" if value.starts_with("otpauth://") => entry.totp = Some(Zeroizing::new(value)),
-            _ if value.is_empty() => {}
-            _ => entry.custom_fields.push(CustomField {
-                name: field.key,
-                value: std::mem::take(&mut value),
-                hidden: field.hidden,
-            }),
+        if in_history {
+            let value = Zeroizing::new(value);
+            if field.key == "Password" {
+                entry.old.0 = value;
+            }
+            return Ok(());
         }
+        match field.key.as_str() {
+            "Title" if entry.title.is_empty() => entry.title = value,
+            "UserName" if entry.username.is_empty() => entry.username = value,
+            "Password" if entry.password.is_empty() => *entry.password = value,
+            "URL" if entry.url.is_empty() => entry.url = value,
+            "Notes" if entry.notes.is_empty() => *entry.notes = value,
+            "otp" if entry.totp.is_none() && value.starts_with("otpauth://") => {
+                entry.totp = Some(Zeroizing::new(value))
+            }
+            _ if value.is_empty() => {}
+            // Other strings, and repeated standard ones.
+            key => {
+                if entry.custom_fields.len() >= MAX_PER_ITEM {
+                    return Err(too_large_item());
+                }
+                let hidden = field.hidden || key == "Password";
+                entry.custom_fields.push(CustomField {
+                    name: field.key,
+                    value: std::mem::take(&mut value),
+                    hidden,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn end_entry(&mut self) -> Result<(), CoreError> {
@@ -306,6 +429,9 @@ impl Parser<'_> {
             && entry.notes.is_empty()
             && entry.totp.is_none()
             && entry.custom_fields.is_empty()
+            && entry.tags.is_empty()
+            && entry.override_url.is_empty()
+            && entry.versions.iter().all(|v| v.0.is_empty())
         {
             let number = self.entries;
             self.vault
@@ -313,6 +439,16 @@ impl Parser<'_> {
             return Ok(());
         }
         self.attachments += usize::from(entry.has_attachment);
+        self.auto_type += usize::from(entry.has_auto_type);
+        let history = self.history(&mut entry);
+        for (name, value) in [
+            ("Tags", std::mem::take(&mut entry.tags)),
+            ("Override URL", std::mem::take(&mut entry.override_url)),
+        ] {
+            if !value.is_empty() {
+                entry.custom_fields.push(visible(name, value));
+            }
+        }
         let name = item_name(
             std::mem::take(&mut entry.title),
             &entry.url,
@@ -334,7 +470,42 @@ impl Parser<'_> {
         item.folder_id = self.groups.last().and_then(|g| g.folder);
         item.notes = std::mem::take(&mut *entry.notes);
         item.custom_fields = entry.custom_fields;
+        item.history = history;
         self.vault.add(item)?;
         Ok(())
+    }
+
+    /// The previous passwords. A version's password was replaced when the next
+    /// version with another password was saved.
+    fn history(&mut self, entry: &mut Entry) -> Vec<PasswordHistoryEntry> {
+        if entry.versions.is_empty() {
+            return Vec::new();
+        }
+        self.vault.tally(
+            "entries with older versions, of which only the passwords are kept",
+            1,
+        );
+        let mut history = Vec::new();
+        let versions = std::mem::take(&mut entry.versions);
+        let mut versions = versions.into_iter().peekable();
+        while let Some((mut password, _)) = versions.next() {
+            let (next, time) = match versions.peek() {
+                Some((next, time)) => (next, *time),
+                None => (&entry.password, entry.modified),
+            };
+            if !password.is_empty() && *password != **next {
+                let password = std::mem::take(&mut *password);
+                history.push(old_password(password, time, self.vault));
+            }
+        }
+        history
+    }
+}
+
+fn visible(name: &str, value: String) -> CustomField {
+    CustomField {
+        name: name.to_owned(),
+        value,
+        hidden: false,
     }
 }

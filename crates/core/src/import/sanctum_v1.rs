@@ -9,7 +9,8 @@ use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Tag};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hkdf::Hkdf;
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -17,11 +18,43 @@ use zeroize::Zeroizing;
 use crate::vault::{CardData, CustomField, IdentityData, ItemKind, LoginData};
 use crate::{CoreError, SecretKey32};
 
-use super::bitwarden::Bounded;
+use super::json::{self, leftovers, object, take_array, take_object, take_text, Shape};
 use super::{
-    drain_unknown, import_error, item_name, json_error, take_array, take_object, take_text,
-    too_many_items, Builder, NewItem,
+    import_error, item_name, json_error, too_many_items, Builder, NewItem, MAX_ITEMS, MAX_PER_ITEM,
 };
+
+use Shape::{List, Object, Skip, Text};
+
+const FIELD: Shape = Object(&[("name", Text), ("value", Text), ("type", Text)]);
+const DATA: Shape = Object(&[
+    ("username", Text),
+    ("password", Text),
+    ("uris", List(&Text, MAX_PER_ITEM)),
+    ("notes", Text),
+    ("content", Text),
+    ("customFields", List(&FIELD, MAX_PER_ITEM)),
+    ("holderName", Text),
+    ("number", Text),
+    ("expiry", Text),
+    ("cvv", Text),
+    ("firstName", Text),
+    ("lastName", Text),
+    ("email", Text),
+    ("phone", Text),
+    ("address", Text),
+    ("city", Text),
+    ("postalCode", Text),
+    ("country", Text),
+]);
+const ITEM: Shape = Object(&[
+    ("type", Text),
+    ("name", Text),
+    ("favorite", Text),
+    ("data", DATA),
+    ("id", Skip),
+    ("createdAt", Skip),
+    ("updatedAt", Skip),
+]);
 
 // v1 defaults are 3 iterations, 64 MiB, 4 lanes. Ceilings are four times that.
 const MAX_ITERATIONS: u32 = 4 * 3;
@@ -40,7 +73,7 @@ struct Export {
     version: u64,
     kdf_params: KdfParamsV1,
     protected_symmetric_key: String,
-    items: Bounded<Row>,
+    items: Rows,
 }
 
 #[derive(Deserialize)]
@@ -55,9 +88,97 @@ struct KdfParamsV1 {
 #[derive(Deserialize)]
 struct Row {
     #[serde(default, rename = "type")]
-    kind: Value,
+    kind: StringOnly,
     #[serde(default)]
-    encrypted_data: Value,
+    encrypted_data: StringOnly,
+}
+
+/// At most [`MAX_ITEMS`] rows are stored; `overflow` says there were more.
+struct Rows {
+    list: Vec<Row>,
+    overflow: bool,
+}
+
+impl<'de> Deserialize<'de> for Rows {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowsVisitor;
+
+        impl<'de> Visitor<'de> for RowsVisitor {
+            type Value = Rows;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of items")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Rows, A::Error> {
+                let mut list = Vec::new();
+                while list.len() < MAX_ITEMS {
+                    match seq.next_element()? {
+                        Some(row) => list.push(row),
+                        None => {
+                            return Ok(Rows {
+                                list,
+                                overflow: false,
+                            })
+                        }
+                    }
+                }
+                let mut overflow = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    overflow = true;
+                }
+                Ok(Rows { list, overflow })
+            }
+        }
+
+        deserializer.deserialize_seq(RowsVisitor)
+    }
+}
+
+/// A string, or nothing: anything else is read without being kept.
+#[derive(Default)]
+struct StringOnly(Option<String>);
+
+impl<'de> Deserialize<'de> for StringOnly {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StringVisitor;
+
+        impl<'de> Visitor<'de> for StringVisitor {
+            type Value = StringOnly;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<StringOnly, E> {
+                Ok(StringOnly(Some(v.to_owned())))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<StringOnly, E> {
+                Ok(StringOnly(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<StringOnly, E> {
+                Ok(StringOnly(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<StringOnly, E> {
+                Ok(StringOnly(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<StringOnly, E> {
+                Ok(StringOnly(None))
+            }
+            fn visit_unit<E>(self) -> Result<StringOnly, E> {
+                Ok(StringOnly(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StringOnly, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(StringOnly(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StringOnly, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(StringOnly(None))
+            }
+        }
+
+        deserializer.deserialize_any(StringVisitor)
+    }
 }
 
 struct Kdf {
@@ -173,18 +294,23 @@ pub(super) fn import(
     for (number, row) in (1usize..).zip(export.items.list) {
         let plaintext = row
             .encrypted_data
-            .as_str()
+            .0
+            .as_deref()
             .and_then(|text| STANDARD.decode(text).ok())
             .and_then(|blob| open(&key, &blob));
         let Some(plaintext) = plaintext else {
             vault.warn(format!("item {number}: could not be decrypted, skipped"));
             continue;
         };
-        let Ok(Value::Object(map)) = serde_json::from_slice(&plaintext) else {
-            vault.warn(format!("item {number}: unreadable content, skipped"));
-            continue;
+        let map = match json::read(&plaintext, &ITEM, vault) {
+            Ok(Value::Object(map)) => map,
+            Err(error @ CoreError::Malformed(_)) => return Err(error),
+            _ => {
+                vault.warn(format!("item {number}: unreadable content, skipped"));
+                continue;
+            }
         };
-        let item = convert(number, map, row.kind.as_str().unwrap_or(""), vault);
+        let item = convert(number, map, row.kind.0.as_deref().unwrap_or(""), vault);
         vault.add(item)?;
     }
     Ok(())
@@ -196,19 +322,20 @@ fn convert(
     row_kind: &str,
     vault: &mut Builder,
 ) -> NewItem {
-    let inner_kind = take_text(&mut map, "type");
-    let name = take_text(&mut map, "name");
-    let favorite = take_text(&mut map, "favorite") == "true";
-    let mut data = take_object(&mut map, "data");
-    let mut notes = take_text(&mut data, "notes");
-    let content = take_text(&mut data, "content");
+    let inner_kind = take_text(&mut map, "type", vault);
+    let name = take_text(&mut map, "name", vault);
+    let favorite = take_text(&mut map, "favorite", vault) == "true";
+    let mut data = take_object(&mut map, "data", vault);
+    let mut notes = take_text(&mut data, "notes", vault);
+    let content = take_text(&mut data, "content", vault);
     if !content.is_empty() {
         if !notes.is_empty() {
             notes.push('\n');
         }
         notes.push_str(&content);
     }
-    let custom_fields = custom_fields(take_array(&mut data, "customFields"));
+    let custom_fields = take_array(&mut data, "customFields", vault);
+    let custom_fields = fields_of(custom_fields, vault);
     let mut url = String::new();
     let mut username = String::new();
 
@@ -220,37 +347,38 @@ fn convert(
     };
     let kind = match kind {
         "login" => {
-            let uris: Vec<String> = take_array(&mut data, "uris")
-                .into_iter()
-                .filter_map(|v| match v {
-                    Value::String(uri) if !uri.is_empty() => Some(uri),
-                    _ => None,
-                })
-                .collect();
-            username = take_text(&mut data, "username");
+            let mut uris = Vec::new();
+            for value in take_array(&mut data, "uris", vault) {
+                match value {
+                    Value::String(uri) if !uri.is_empty() => uris.push(uri),
+                    Value::String(_) | Value::Null => {}
+                    _ => vault.tally("values of an unexpected type not imported", 1),
+                }
+            }
+            username = take_text(&mut data, "username", vault);
             url = uris.first().cloned().unwrap_or_default();
             ItemKind::Login(LoginData {
                 username: username.clone(),
-                password: take_text(&mut data, "password"),
+                password: take_text(&mut data, "password", vault),
                 uris,
                 totp: None,
             })
         }
         "note" => ItemKind::SecureNote,
         "card" => {
-            let expiry = take_text(&mut data, "expiry");
+            let expiry = take_text(&mut data, "expiry", vault);
             let (month, year) = expiry.split_once('/').unwrap_or((&expiry, ""));
             ItemKind::Card(CardData {
-                holder: take_text(&mut data, "holderName"),
-                number: take_text(&mut data, "number"),
+                holder: take_text(&mut data, "holderName", vault),
+                number: take_text(&mut data, "number", vault),
                 exp_month: month.trim().to_owned(),
                 exp_year: year.trim().to_owned(),
-                cvv: take_text(&mut data, "cvv"),
+                cvv: take_text(&mut data, "cvv", vault),
                 brand: String::new(),
             })
         }
         "identity" => {
-            let mut text = |key: &str| take_text(&mut data, key);
+            let mut text = |key: &str| take_text(&mut data, key, vault);
             let street = text("address");
             let town = [text("postalCode"), text("city")].join(" ");
             let country = text("country");
@@ -274,8 +402,11 @@ fn convert(
             ItemKind::SecureNote
         }
     };
-    drain_unknown(data, &[], vault);
-    drain_unknown(map, &["id", "createdAt", "updatedAt"], vault);
+    leftovers(
+        data,
+        "values that do not fit the item type not imported",
+        vault,
+    );
 
     let mut item = NewItem::new(kind, item_name(name, &url, &username));
     item.favorite = favorite;
@@ -285,15 +416,15 @@ fn convert(
 }
 
 /// v1 field types: `text`, `password`, `boolean`.
-fn custom_fields(values: Vec<Value>) -> Vec<CustomField> {
+fn fields_of(values: Vec<Value>, vault: &mut Builder) -> Vec<CustomField> {
     let mut fields = Vec::new();
     for value in values {
-        let Value::Object(mut field) = value else {
+        let Some(mut field) = object(value, vault) else {
             continue;
         };
-        let hidden = take_text(&mut field, "type") == "password";
-        let name = take_text(&mut field, "name");
-        let value = take_text(&mut field, "value");
+        let hidden = take_text(&mut field, "type", vault) == "password";
+        let name = take_text(&mut field, "name", vault);
+        let value = take_text(&mut field, "value", vault);
         if !name.is_empty() || !value.is_empty() {
             fields.push(CustomField {
                 name,

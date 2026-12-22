@@ -1,128 +1,137 @@
 //! Unencrypted Bitwarden JSON export.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::marker::PhantomData;
+use std::collections::HashMap;
 
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::vault::{CardData, CustomField, IdentityData, ItemKind, LoginData};
 use crate::CoreError;
 
+use super::json::{self, leftovers, object, take_array, take_object, take_text, Shape};
 use super::{
-    drain_unknown, import_error, item_name, json_error, take_array, take_object, take_text,
-    too_many_items, wipe, Builder, NewItem, MAX_ITEMS,
+    import_error, item_name, old_password, parse_time, Builder, NewItem, MAX_ITEMS, MAX_PER_ITEM,
 };
 
-/// A JSON array that stops being stored after [`MAX_ITEMS`] elements, so that
-/// a file made of millions of tiny elements cannot exhaust memory.
-pub(super) struct Bounded<T> {
-    pub(super) list: Vec<T>,
-    pub(super) overflow: bool,
-}
+use Shape::{Flag, List, Object, Skip, Text};
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Bounded<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BoundedVisitor<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVisitor<T> {
-            type Value = Bounded<T>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an array")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut list = Vec::new();
-                while list.len() < MAX_ITEMS {
-                    match seq.next_element()? {
-                        Some(element) => list.push(element),
-                        None => {
-                            return Ok(Bounded {
-                                list,
-                                overflow: false,
-                            })
-                        }
-                    }
-                }
-                let mut overflow = false;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
-                    overflow = true;
-                }
-                Ok(Bounded { list, overflow })
-            }
-        }
-
-        deserializer.deserialize_seq(BoundedVisitor(PhantomData))
-    }
-}
-
-#[derive(Deserialize)]
-struct Export {
-    #[serde(default)]
-    encrypted: bool,
-    #[serde(default)]
-    folders: Option<Bounded<Value>>,
-    items: Bounded<Value>,
-    #[serde(flatten)]
-    other: BTreeMap<String, IgnoredAny>,
-}
-
-/// Item fields that are understood or deliberately not imported.
-const KNOWN_ITEM_FIELDS: &[&str] = &[
-    "id",
-    "organizationId",
-    "reprompt",
-    "secureNote",
-    "sshKey",
-    "collectionIds",
-    "revisionDate",
-    "creationDate",
-    "deletedDate",
-    "archivedDate",
-    "passwordHistory",
-    "key",
-];
+const URI: Shape = Object(&[("uri", Text), ("match", Flag)]);
+const LOGIN: Shape = Object(&[
+    ("uris", List(&URI, MAX_PER_ITEM)),
+    ("username", Text),
+    ("password", Text),
+    ("totp", Text),
+    ("fido2Credentials", Flag),
+    ("passwordRevisionDate", Skip),
+]);
+const FIELD: Shape = Object(&[
+    ("name", Text),
+    ("value", Text),
+    ("type", Text),
+    ("linkedId", Flag),
+]);
+const CARD: Shape = Object(&[
+    ("cardholderName", Text),
+    ("brand", Text),
+    ("number", Text),
+    ("expMonth", Text),
+    ("expYear", Text),
+    ("code", Text),
+]);
+const IDENTITY: Shape = Object(&[
+    ("title", Text),
+    ("firstName", Text),
+    ("middleName", Text),
+    ("lastName", Text),
+    ("address1", Text),
+    ("address2", Text),
+    ("address3", Text),
+    ("city", Text),
+    ("state", Text),
+    ("postalCode", Text),
+    ("country", Text),
+    ("company", Text),
+    ("email", Text),
+    ("phone", Text),
+    ("ssn", Text),
+    ("username", Text),
+    ("passportNumber", Text),
+    ("licenseNumber", Text),
+]);
+const SSH_KEY: Shape = Object(&[
+    ("privateKey", Text),
+    ("publicKey", Text),
+    ("keyFingerprint", Text),
+]);
+const OLD: Shape = Object(&[("password", Text), ("lastUsedDate", Text)]);
+const ITEM: Shape = Object(&[
+    ("type", Text),
+    ("name", Text),
+    ("notes", Text),
+    ("favorite", Text),
+    ("folderId", Text),
+    ("fields", List(&FIELD, MAX_PER_ITEM)),
+    ("login", LOGIN),
+    ("card", CARD),
+    ("identity", IDENTITY),
+    ("sshKey", SSH_KEY),
+    ("passwordHistory", List(&OLD, MAX_PER_ITEM)),
+    ("reprompt", Text),
+    ("collectionIds", Flag),
+    ("deletedDate", Flag),
+    ("archivedDate", Flag),
+    ("id", Skip),
+    ("organizationId", Skip),
+    ("secureNote", Skip),
+    ("revisionDate", Skip),
+    ("creationDate", Skip),
+    ("key", Skip),
+]);
+const FOLDER: Shape = Object(&[("id", Text), ("name", Text)]);
+const EXPORT: Shape = Object(&[
+    ("encrypted", Text),
+    ("folders", List(&FOLDER, MAX_ITEMS)),
+    ("items", List(&ITEM, MAX_ITEMS)),
+]);
 
 pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
-    let export: Export = serde_json::from_slice(data).map_err(|e| json_error(&e))?;
-    if export.encrypted {
+    let Value::Object(mut export) = json::read(data, &EXPORT, vault)? else {
+        return Err(import_error("not a Bitwarden JSON export"));
+    };
+    if take_text(&mut export, "encrypted", vault) == "true" {
         return Err(import_error(
             "encrypted Bitwarden exports are not supported: export as unencrypted JSON",
         ));
     }
-    let folders = export.folders.map(|f| (f.list, f.overflow));
-    let (folders, folder_overflow) = folders.unwrap_or_default();
-    if folder_overflow || export.items.overflow {
-        return Err(too_many_items());
-    }
-    for name in export.other.keys() {
-        vault.unknown_field(name);
-    }
+    let Some(Value::Array(items)) = export.remove("items") else {
+        return Err(import_error("not a Bitwarden JSON export: no item list"));
+    };
 
     let mut folder_ids = HashMap::new();
-    for folder in folders {
-        let Value::Object(mut folder) = folder else {
+    for folder in take_array(&mut export, "folders", vault) {
+        let Some(mut folder) = object(folder, vault) else {
             continue;
         };
-        let id = take_text(&mut folder, "id");
-        if let Some(uuid) = vault.folder_for_path(&take_text(&mut folder, "name"))? {
+        let id = take_text(&mut folder, "id", vault);
+        let name = take_text(&mut folder, "name", vault);
+        if let Some(uuid) = vault.folder_for_path(&name)? {
             folder_ids.insert(id, uuid);
         }
     }
 
-    for (number, value) in (1usize..).zip(export.items.list) {
-        let Value::Object(mut map) = value else {
-            vault.warn(format!("item {number}: not an object, skipped"));
+    for (number, value) in (1usize..).zip(items) {
+        let Some(mut map) = object(value, vault) else {
             continue;
         };
-        let folder_key = take_text(&mut map, "folderId");
-        let Some(mut item) = convert(number, &mut map, vault) else {
+        let folder_key = take_text(&mut map, "folderId", vault);
+        let item = convert(number, &mut map, vault);
+        leftovers(
+            map,
+            "values that do not fit the item type not imported",
+            vault,
+        );
+        let Some(mut item) = item else {
             vault.warn(format!("item {number}: no useful field, skipped"));
-            drain_unknown(map, KNOWN_ITEM_FIELDS, vault);
             continue;
         };
         if !folder_key.is_empty() {
@@ -131,7 +140,6 @@ pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> 
                 vault.warn(format!("item {number}: its folder is not in the file"));
             }
         }
-        drain_unknown(map, KNOWN_ITEM_FIELDS, vault);
         vault.add(item)?;
     }
     Ok(())
@@ -139,37 +147,70 @@ pub(super) fn import(data: &[u8], vault: &mut Builder) -> Result<(), CoreError> 
 
 /// `None` if the item holds nothing worth keeping.
 fn convert(number: usize, map: &mut Map<String, Value>, vault: &mut Builder) -> Option<NewItem> {
-    let kind_number = take_text(map, "type");
-    let name = take_text(map, "name");
-    let notes = take_text(map, "notes").replace("\r\n", "\n");
-    let favorite = take_text(map, "favorite") == "true";
-    let mut custom_fields = custom_fields(take_array(map, "fields"));
+    let kind_number = take_text(map, "type", vault);
+    let name = take_text(map, "name", vault);
+    let notes = take_text(map, "notes", vault).replace("\r\n", "\n");
+    let favorite = take_text(map, "favorite", vault) == "true";
+    let fields = take_array(map, "fields", vault);
+    let mut custom_fields = custom_fields(fields, vault);
+    let mut history = Vec::new();
+    for old in take_array(map, "passwordHistory", vault) {
+        let Some(mut old) = object(old, vault) else {
+            continue;
+        };
+        let password = take_text(&mut old, "password", vault);
+        let time = parse_time(&take_text(&mut old, "lastUsedDate", vault));
+        if !password.is_empty() {
+            history.push(old_password(password, time, vault));
+        }
+    }
+    history.sort_by_key(|h| h.changed_ms);
+
+    for (key, what) in [
+        ("collectionIds", "items lose their organization collections"),
+        (
+            "deletedDate",
+            "items from the trash imported as ordinary items",
+        ),
+        ("archivedDate", "archived items imported as ordinary items"),
+    ] {
+        if map.remove(key) == Some(Value::Bool(true)) {
+            vault.tally(what, 1);
+        }
+    }
+    if take_text(map, "reprompt", vault) == "1" {
+        vault.tally("items lose their master password re-prompt", 1);
+    }
+
     let mut url = String::new();
     let mut username = String::new();
     let mut has_data = false;
 
     let kind = match kind_number.as_str() {
         "1" => {
-            let mut login = take_object(map, "login");
+            let mut login = take_object(map, "login", vault);
             let mut uris = Vec::new();
-            for entry in take_array(&mut login, "uris") {
-                if let Value::Object(mut entry) = entry {
-                    let uri = take_text(&mut entry, "uri");
-                    if !uri.is_empty() {
-                        uris.push(uri);
-                    }
+            for entry in take_array(&mut login, "uris", vault) {
+                let Some(mut entry) = object(entry, vault) else {
+                    continue;
+                };
+                let uri = take_text(&mut entry, "uri", vault);
+                if !uri.is_empty() {
+                    uris.push(uri);
+                }
+                if entry.remove("match") == Some(Value::Bool(true)) {
+                    vault.tally("URL matching rules not imported", 1);
                 }
             }
             let data = LoginData {
-                username: take_text(&mut login, "username"),
-                password: take_text(&mut login, "password"),
-                totp: Some(take_text(&mut login, "totp")).filter(|t| !t.is_empty()),
+                username: take_text(&mut login, "username", vault),
+                password: take_text(&mut login, "password", vault),
+                totp: Some(take_text(&mut login, "totp", vault)).filter(|t| !t.is_empty()),
                 uris,
             };
-            if !take_array(&mut login, "fido2Credentials").is_empty() {
-                vault.warn(format!("item {number}: passkeys are not imported"));
+            if login.remove("fido2Credentials") == Some(Value::Bool(true)) {
+                vault.tally("items whose passkeys are not imported", 1);
             }
-            drain_unknown(login, &["passwordRevisionDate"], vault);
             url = data.uris.first().cloned().unwrap_or_default();
             username = data.username.clone();
             has_data = !(data.username.is_empty()
@@ -180,29 +221,31 @@ fn convert(number: usize, map: &mut Map<String, Value>, vault: &mut Builder) -> 
         }
         "2" => ItemKind::SecureNote,
         "3" => {
-            let mut card = take_object(map, "card");
+            let mut card = take_object(map, "card", vault);
+            let mut text = |key: &str| take_text(&mut card, key, vault);
             let data = CardData {
-                holder: take_text(&mut card, "cardholderName"),
-                number: take_text(&mut card, "number"),
-                exp_month: take_text(&mut card, "expMonth"),
-                exp_year: take_text(&mut card, "expYear"),
-                cvv: take_text(&mut card, "code"),
-                brand: take_text(&mut card, "brand"),
+                holder: text("cardholderName"),
+                number: text("number"),
+                exp_month: text("expMonth"),
+                exp_year: text("expYear"),
+                cvv: text("code"),
+                brand: text("brand"),
             };
-            drain_unknown(card, &[], vault);
             has_data = [
                 &data.holder,
                 &data.number,
                 &data.exp_month,
                 &data.exp_year,
                 &data.cvv,
+                &data.brand,
             ]
             .iter()
             .any(|v| !v.is_empty());
             ItemKind::Card(data)
         }
         "4" => {
-            let data = identity(take_object(map, "identity"), &mut custom_fields, vault);
+            let map = take_object(map, "identity", vault);
+            let data = identity(map, &mut custom_fields, vault);
             has_data = [
                 &data.title,
                 &data.first_name,
@@ -215,6 +258,24 @@ fn convert(number: usize, map: &mut Map<String, Value>, vault: &mut Builder) -> 
             .any(|v| !v.is_empty());
             ItemKind::Identity(data)
         }
+        "5" => {
+            let mut key = take_object(map, "sshKey", vault);
+            for (field, label) in [
+                ("privateKey", "SSH private key"),
+                ("publicKey", "SSH public key"),
+                ("keyFingerprint", "SSH key fingerprint"),
+            ] {
+                let value = take_text(&mut key, field, vault);
+                if !value.is_empty() {
+                    custom_fields.push(CustomField {
+                        name: label.to_owned(),
+                        value,
+                        hidden: true,
+                    });
+                }
+            }
+            ItemKind::SecureNote
+        }
         other => {
             let other: u32 = other.parse().unwrap_or(0);
             vault.warn(format!(
@@ -224,33 +285,36 @@ fn convert(number: usize, map: &mut Map<String, Value>, vault: &mut Builder) -> 
             ItemKind::SecureNote
         }
     };
-    // Whatever the type did not use is not reported field by field.
-    for unused in ["login", "card", "identity"] {
-        if let Some(mut value) = map.remove(unused) {
-            wipe(&mut value);
-        }
-    }
 
-    if !has_data && name.trim().is_empty() && notes.is_empty() && custom_fields.is_empty() {
+    if !has_data
+        && name.trim().is_empty()
+        && notes.is_empty()
+        && custom_fields.is_empty()
+        && history.is_empty()
+    {
         return None;
     }
     let mut item = NewItem::new(kind, item_name(name, &url, &username));
     item.favorite = favorite;
     item.notes = notes;
     item.custom_fields = custom_fields;
+    item.history = history;
     Some(item)
 }
 
 /// Bitwarden field types: 0 text, 1 hidden, 2 boolean, 3 linked (no value).
-fn custom_fields(values: Vec<Value>) -> Vec<CustomField> {
+fn custom_fields(values: Vec<Value>, vault: &mut Builder) -> Vec<CustomField> {
     let mut fields = Vec::new();
     for value in values {
-        let Value::Object(mut field) = value else {
+        let Some(mut field) = object(value, vault) else {
             continue;
         };
-        let hidden = take_text(&mut field, "type") == "1";
-        let name = take_text(&mut field, "name");
-        let value = take_text(&mut field, "value");
+        let hidden = take_text(&mut field, "type", vault) == "1";
+        let name = take_text(&mut field, "name", vault);
+        let value = take_text(&mut field, "value", vault);
+        if field.remove("linkedId") == Some(Value::Bool(true)) {
+            vault.tally("linked custom fields lose their link", 1);
+        }
         if !name.is_empty() || !value.is_empty() {
             fields.push(CustomField {
                 name,
@@ -268,7 +332,7 @@ fn identity(
     custom_fields: &mut Vec<CustomField>,
     vault: &mut Builder,
 ) -> IdentityData {
-    let mut text = |key: &str| take_text(&mut map, key);
+    let mut text = |key: &str| take_text(&mut map, key, vault);
     let join = |parts: &[String], separator: &str| {
         let parts: Vec<&str> = parts
             .iter()
@@ -306,6 +370,5 @@ fn identity(
             });
         }
     }
-    drain_unknown(map, &[], vault);
     data
 }

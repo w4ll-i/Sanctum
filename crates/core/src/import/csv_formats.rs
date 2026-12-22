@@ -1,12 +1,33 @@
 //! The CSV exports. Columns are found by header name, never by position.
+//!
+//! KeePass 1.x escapes `"` and `\` with a backslash
+//! (<https://keepass.info/help/base/importexport.html>). KeePassXC doubles
+//! quotes and starts every group path with the root group's name
+//! (`CsvExporter.cpp`).
+//!
+//! Not confirmed against upstream sources: the 1Password header strings and
+//! quote escaping (quotes are taken as doubled), and how Bitwarden writes
+//! several URLs or custom fields into one cell.
 
 use crate::vault::{CustomField, ItemKind, LoginData};
 use crate::CoreError;
 
-use super::{import_error, item_name, shorten, Builder, NewItem};
+use super::{import_error, item_name, shorten, too_large_item, Builder, NewItem, MAX_PER_ITEM};
+
+/// Most columns a row may have.
+const MAX_COLUMNS: usize = 256;
+
+/// Which export's particularities apply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Plain,
+    OnePassword,
+    KeePass,
+}
 
 /// The header names, in lower case, that each piece of an item may go by.
 pub(super) struct Layout {
+    dialect: Dialect,
     title: &'static [&'static str],
     url: &'static [&'static str],
     username: &'static [&'static str],
@@ -18,13 +39,20 @@ pub(super) struct Layout {
     kind: &'static [&'static str],
     /// Bitwarden's `name: value` lines.
     fields: &'static [&'static str],
-    /// Columns that are expected and deliberately not imported.
+    tags: &'static [&'static str],
+    archived: &'static [&'static str],
+    /// Firefox's HTTP authentication realm.
+    realm: &'static [&'static str],
+    /// Bitwarden's master password re-prompt flag.
+    reprompt: &'static [&'static str],
+    /// Metadata that is expected and deliberately not imported.
     ignored: &'static [&'static str],
     /// Whether one URL cell can hold several comma-separated URLs.
     comma_separated_urls: bool,
 }
 
 const NONE: Layout = Layout {
+    dialect: Dialect::Plain,
     title: &[],
     url: &[],
     username: &[],
@@ -35,6 +63,10 @@ const NONE: Layout = Layout {
     favorite: &[],
     kind: &[],
     fields: &[],
+    tags: &[],
+    archived: &[],
+    realm: &[],
+    reprompt: &[],
     ignored: &[],
     comma_separated_urls: false,
 };
@@ -50,8 +82,9 @@ pub(super) const BITWARDEN: Layout = Layout {
     favorite: &["favorite"],
     kind: &["type"],
     fields: &["fields"],
-    ignored: &["reprompt"],
+    reprompt: &["reprompt"],
     comma_separated_urls: true,
+    ..NONE
 };
 
 pub(super) const CHROME: Layout = Layout {
@@ -67,8 +100,8 @@ pub(super) const FIREFOX: Layout = Layout {
     url: &["url"],
     username: &["username"],
     password: &["password"],
+    realm: &["httprealm"],
     ignored: &[
-        "httprealm",
         "formactionorigin",
         "guid",
         "timecreated",
@@ -79,19 +112,23 @@ pub(super) const FIREFOX: Layout = Layout {
 };
 
 pub(super) const ONEPASSWORD: Layout = Layout {
+    dialect: Dialect::OnePassword,
     title: &["title", "name"],
     url: &["url", "website", "urls", "login url"],
     username: &["username", "login username"],
     password: &["password", "login password"],
     notes: &["notes", "notesplain"],
     totp: &["otpauth", "totp", "one-time password"],
-    favorite: &["favorite"],
+    favorite: &["favorite", "favorite status"],
     kind: &["type"],
-    ignored: &["archived", "tags", "uuid"],
+    tags: &["tags"],
+    archived: &["archived", "archived status"],
+    ignored: &["uuid"],
     ..NONE
 };
 
 pub(super) const KEEPASS: Layout = Layout {
+    dialect: Dialect::KeePass,
     title: &["title", "account"],
     url: &["url", "web site"],
     username: &["username", "login name", "user name"],
@@ -103,15 +140,58 @@ pub(super) const KEEPASS: Layout = Layout {
     ..NONE
 };
 
-pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Result<(), CoreError> {
-    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
-        return Err(import_error(
-            "UTF-16 is not supported: save the file as UTF-8",
-        ));
+const TRUE: [&str; 3] = ["1", "true", "yes"];
+
+fn is_true(value: &str) -> bool {
+    TRUE.contains(&value.trim().to_lowercase().as_str())
+}
+
+/// Refuses rows with too many columns, before the parser stores them, and a
+/// quoted field still open at the end of the file, which it would accept.
+/// With `header_only`, stops at the end of the first row.
+fn check_structure(data: &[u8], backslash: bool, header_only: bool) -> Result<(), CoreError> {
+    #[derive(Clone, Copy)]
+    enum State {
+        FieldStart,
+        Unquoted,
+        Quoted,
+        Escaped,
+        QuoteSeen,
     }
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(data);
-    let names: Vec<String> = reader
+    let mut state = State::FieldStart;
+    let mut columns = 1;
+    for &byte in data {
+        state = match (state, byte) {
+            (State::FieldStart, b'"') => State::Quoted,
+            (State::Quoted, b'\\') if backslash => State::Escaped,
+            (State::Quoted, b'"') => State::QuoteSeen,
+            (State::Quoted | State::Escaped, _) => State::Quoted,
+            (State::QuoteSeen, b'"') if !backslash => State::Quoted,
+            (_, b',') => {
+                columns += 1;
+                if columns > MAX_COLUMNS {
+                    return Err(CoreError::Malformed("too many CSV columns".into()));
+                }
+                State::FieldStart
+            }
+            (_, b'\r' | b'\n') => {
+                if header_only {
+                    return Ok(());
+                }
+                columns = 1;
+                State::FieldStart
+            }
+            _ => State::Unquoted,
+        };
+    }
+    if matches!(state, State::Quoted | State::Escaped) {
+        return Err(import_error("a quoted field is never closed"));
+    }
+    Ok(())
+}
+
+fn header_names(data: &[u8]) -> Result<Vec<String>, CoreError> {
+    Ok(csv::Reader::from_reader(data)
         .headers()
         .map_err(|_| import_error("the header row is not valid UTF-8"))?
         .iter()
@@ -119,7 +199,32 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
             name.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
                 .to_lowercase()
         })
-        .collect();
+        .collect())
+}
+
+pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Result<(), CoreError> {
+    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+        return Err(import_error(
+            "UTF-16 is not supported: save the file as UTF-8",
+        ));
+    }
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    // The header row alone first, to know the dialect of the rest.
+    check_structure(data, false, true)?;
+    let names = header_names(data)?;
+    let has = |wanted: &[&str]| wanted.iter().all(|w| names.iter().any(|n| n == w));
+    let keepass = layout.dialect == Dialect::KeePass;
+    let keepass_1 = keepass && has(&["account", "login name", "web site"]);
+    let keepass_xc =
+        keepass && has(&["group", "title", "totp", "icon", "last modified", "created"]);
+    check_structure(data, keepass_1, false)?;
+
+    let mut builder = csv::ReaderBuilder::new();
+    builder.flexible(true);
+    if keepass_1 {
+        builder.escape(Some(b'\\')).double_quote(false);
+    }
+    let mut reader = builder.from_reader(data);
 
     let column = |aliases: &[&str]| {
         aliases
@@ -136,26 +241,26 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
     let favorite = column(layout.favorite);
     let kind = column(layout.kind);
     let fields = column(layout.fields);
+    let tags = column(layout.tags);
+    let archived = column(layout.archived);
+    let realm = column(layout.realm);
+    let reprompt = column(layout.reprompt);
     if [title, url, username, password].iter().all(Option::is_none) {
         return Err(import_error("no recognised column in the header row"));
     }
 
-    let known = [
-        layout.title,
-        layout.url,
-        layout.username,
-        layout.password,
-        layout.notes,
-        layout.totp,
-        layout.folder,
-        layout.favorite,
-        layout.kind,
-        layout.fields,
-        layout.ignored,
+    let used = [
+        title, url, username, password, notes, totp, folder, favorite, kind, fields, tags,
+        archived, realm, reprompt,
     ];
-    for name in &names {
-        if !known.iter().any(|list| list.contains(&name.as_str())) {
-            vault.warn(format!("unknown column {:?} ignored", shorten(name)));
+    // Columns nothing reads: unknown ones, other aliases, repeated headers.
+    let extras: Vec<usize> = (0..names.len())
+        .filter(|&i| !used.contains(&Some(i)) && !layout.ignored.contains(&names[i].as_str()))
+        .collect();
+    let lost = |index: usize| format!("column {:?} not imported", shorten(&names[index]));
+    for &index in &extras {
+        if !layout.url.contains(&names[index].as_str()) {
+            vault.tally(lost(index), 0);
         }
     }
 
@@ -174,18 +279,56 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
         }
         let get = |index: Option<usize>| index.and_then(|i| record.get(i)).unwrap_or("");
 
-        let useful = [title, url, username, password, notes, totp, fields];
-        if useful.iter().all(|&i| get(i).trim().is_empty()) {
+        if layout.dialect == Dialect::OnePassword {
+            let doubtful = record.iter().filter(|v| v.contains("\\\"")).count();
+            if doubtful > 0 {
+                vault.tally(
+                    "values containing a backslash before a quote, kept as written",
+                    doubtful,
+                );
+            }
+        }
+
+        let mut uris = Vec::new();
+        split_urls(get(url), layout.comma_separated_urls, &mut uris)?;
+        for &index in &extras {
+            let value = get(Some(index));
+            let name = names[index].as_str();
+            if value.trim().is_empty() {
+                continue;
+            }
+            if layout.url.contains(&name) {
+                let mut more = Vec::new();
+                split_urls(value, layout.comma_separated_urls, &mut more)?;
+                for uri in more {
+                    if !uris.contains(&uri) {
+                        if uris.len() >= MAX_PER_ITEM {
+                            return Err(too_large_item());
+                        }
+                        uris.push(uri);
+                    }
+                }
+            } else {
+                vault.tally(lost(index), 1);
+            }
+        }
+
+        let useful = [title, username, password, notes, totp, fields, tags, realm];
+        if uris.is_empty() && useful.iter().all(|&i| get(i).trim().is_empty()) {
             vault.warn(format!("row {row}: no useful field, skipped"));
             continue;
         }
+        let commas = uris.iter().filter(|u| u.contains(',')).count();
+        if layout.comma_separated_urls && commas > 0 {
+            vault.tally("URLs containing a comma, kept as one address", commas);
+        }
 
-        let uris = split_urls(get(url), layout.comma_separated_urls);
         let first_url = uris.first().map_or("", String::as_str);
         let name = item_name(get(title).to_owned(), first_url, get(username));
-        let has_credentials = [url, username, password, totp]
-            .iter()
-            .any(|&i| !get(i).trim().is_empty());
+        let has_credentials = !uris.is_empty()
+            || [username, password, totp]
+                .iter()
+                .any(|&i| !get(i).trim().is_empty());
 
         let is_login = match get(kind).trim().to_lowercase().as_str() {
             "" | "login" | "password" => true,
@@ -193,7 +336,9 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
             other => {
                 let typed = matches!(other, "card" | "credit card" | "identity");
                 let is_login = has_credentials && !typed;
-                if !is_login {
+                if is_login {
+                    vault.tally("records of another type imported as logins", 1);
+                } else {
                     vault.warn(format!(
                         "row {row}: record type not supported in CSV, imported as a secure note"
                     ));
@@ -202,7 +347,24 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
             }
         };
 
-        let mut custom_fields = parse_fields(get(fields));
+        let (mut custom_fields, unmarked) = parse_fields(get(fields))?;
+        if unmarked > 0 {
+            vault.tally(
+                "custom fields whose hidden status is unknown, imported as hidden",
+                unmarked,
+            );
+        }
+        let mut add_field = |label: &str, value: &str, hidden: bool| {
+            if !value.is_empty() {
+                custom_fields.push(CustomField {
+                    name: label.to_owned(),
+                    value: value.to_owned(),
+                    hidden,
+                });
+            }
+        };
+        add_field("Tags", get(tags), false);
+        add_field("HTTP realm", get(realm), false);
         let item_kind = if is_login {
             ItemKind::Login(LoginData {
                 username: get(username).to_owned(),
@@ -212,29 +374,30 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
             })
         } else {
             // A note has no login fields: keep whatever the row had.
-            for (label, index, hidden) in [
-                ("URL", url, false),
-                ("Username", username, false),
-                ("Password", password, true),
-                ("TOTP", totp, true),
-            ] {
-                if !get(index).is_empty() {
-                    custom_fields.push(CustomField {
-                        name: label.to_owned(),
-                        value: get(index).to_owned(),
-                        hidden,
-                    });
-                }
+            for uri in &uris {
+                add_field("URL", uri, false);
             }
+            add_field("Username", get(username), false);
+            add_field("Password", get(password), true);
+            add_field("TOTP", get(totp), true);
             ItemKind::SecureNote
         };
 
+        if is_true(get(archived)) {
+            vault.tally("archived items imported as ordinary items", 1);
+        }
+        if get(reprompt).trim() == "1" {
+            vault.tally("items lose their master password re-prompt", 1);
+        }
+
+        // KeePassXC starts every path with the database's root group.
+        let path = match get(folder) {
+            path if keepass_xc => path.split_once('/').map_or("", |(_, rest)| rest),
+            path => path,
+        };
         let mut item = NewItem::new(item_kind, name);
-        item.folder_id = vault.folder_for_path(get(folder))?;
-        item.favorite = matches!(
-            get(favorite).trim().to_lowercase().as_str(),
-            "1" | "true" | "yes"
-        );
+        item.folder_id = vault.folder_for_path(path)?;
+        item.favorite = is_true(get(favorite));
         item.notes = get(notes).replace("\r\n", "\n");
         item.custom_fields = custom_fields;
         vault.add(item)?;
@@ -244,58 +407,63 @@ pub(super) fn import(layout: &Layout, data: &[u8], vault: &mut Builder) -> Resul
 
 /// One URL per line. With `commas`, a comma also separates URLs, but only when
 /// what follows starts with a scheme (URLs may contain commas themselves).
-fn split_urls(cell: &str, commas: bool) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
+fn split_urls(cell: &str, commas: bool, urls: &mut Vec<String>) -> Result<(), CoreError> {
     for line in cell.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if !commas {
             urls.push(line.to_owned());
-            continue;
-        }
-        for (index, part) in line.split(',').enumerate() {
-            match urls.last_mut() {
-                Some(last) if index > 0 && !starts_with_scheme(part) => {
-                    last.push(',');
-                    last.push_str(part);
+        } else {
+            let mut start = 0;
+            for (index, _) in line.match_indices(',') {
+                if starts_with_scheme(&line[index + 1..]) && index >= start {
+                    urls.push(line[start..index].to_owned());
+                    start = index + 1;
                 }
-                _ => urls.push(part.to_owned()),
+                if urls.len() > MAX_PER_ITEM {
+                    return Err(too_large_item());
+                }
             }
+            urls.push(line[start..].to_owned());
+        }
+        if urls.len() > MAX_PER_ITEM {
+            return Err(too_large_item());
         }
     }
-    urls
+    Ok(())
 }
 
 fn starts_with_scheme(text: &str) -> bool {
-    text.trim_start()
-        .split_once("://")
-        .is_some_and(|(scheme, _)| {
-            !scheme.is_empty()
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-        })
+    let text = text.trim_start();
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+        .unwrap_or(text.len());
+    end > 0 && text[end..].starts_with("://")
 }
 
-/// `name: value` lines; a line without a colon continues the previous value.
-fn parse_fields(cell: &str) -> Vec<CustomField> {
+/// `name: value` lines. A line without that separator continues the previous
+/// value. The export does not say which fields are hidden, so all are imported
+/// as hidden; the second result is how many.
+fn parse_fields(cell: &str) -> Result<(Vec<CustomField>, usize), CoreError> {
     let mut fields: Vec<CustomField> = Vec::new();
     for line in cell.lines() {
-        match (line.split_once(':'), fields.last_mut()) {
-            (Some((name, value)), _) => fields.push(CustomField {
-                name: name.to_owned(),
-                value: value.strip_prefix(' ').unwrap_or(value).to_owned(),
-                hidden: false,
-            }),
+        let (name, value) = match (line.split_once(": "), fields.last_mut()) {
+            (Some(pair), _) => pair,
             (None, Some(last)) => {
                 last.value.push('\n');
                 last.value.push_str(line);
+                continue;
             }
-            (None, None) if line.is_empty() => {}
-            (None, None) => fields.push(CustomField {
-                name: String::new(),
-                value: line.to_owned(),
-                hidden: false,
-            }),
+            (None, None) if line.is_empty() => continue,
+            (None, None) => ("", line),
+        };
+        if fields.len() >= MAX_PER_ITEM {
+            return Err(too_large_item());
         }
+        fields.push(CustomField {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            hidden: true,
+        });
     }
-    fields
+    let count = fields.len();
+    Ok((fields, count))
 }
