@@ -8,7 +8,7 @@ use sanctum_core::sync::merge::HISTORY_CAP;
 use sanctum_core::vault::{
     decrypt_item, encrypt_item, reencrypt_item, tombstone, verify_item, CardData, CustomField,
     EncryptedItem, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
-    PasswordHistoryEntry, MAX_CUSTOM_ICON_BYTES,
+    PasswordHistoryEntry, MAX_CUSTOM_ICON_BYTES, MAX_ITEM_BLOB_BYTES, MAX_ITEM_PLAINTEXT_BYTES,
 };
 use sanctum_core::{CoreError, SecretKey32};
 use uuid::Uuid;
@@ -241,6 +241,65 @@ fn roundtrip_each_kind() {
         assert!(!encrypted.blob.is_empty(), "{label}");
 
         assert_eq!(decrypt_item(&key, &encrypted).unwrap(), item, "{label}");
+    }
+}
+
+/// A note whose JSON is `size` bytes long.
+fn note_of(size: usize) -> Item {
+    let mut item = item_with(1, ItemKind::SecureNote);
+    item.notes.clear();
+    let rest = serde_json::to_vec(&item).unwrap().len();
+    item.notes = "x".repeat(size - rest);
+    assert_eq!(serde_json::to_vec(&item).unwrap().len(), size);
+    item
+}
+
+#[test]
+fn the_largest_item_is_16_mib_of_json() {
+    assert_eq!(MAX_ITEM_PLAINTEXT_BYTES, 16 * 1024 * 1024);
+    let (key, new_key) = (account_key(), SecretKey32::random());
+    let largest = note_of(MAX_ITEM_PLAINTEXT_BYTES);
+    let encrypted = encrypt_item(&key, &largest, hlc(1, 0, 1), None, &[]).unwrap();
+    assert_eq!(encrypted.blob.len(), MAX_ITEM_BLOB_BYTES);
+    verify_item(&key, &encrypted).unwrap();
+    assert!(decrypt_item(&key, &encrypted).unwrap() == largest);
+    // What can be saved can also be rotated.
+    reencrypt_item(&key, &new_key, &encrypted, hlc(2, 0, 1)).unwrap();
+
+    let too_large = note_of(MAX_ITEM_PLAINTEXT_BYTES + 1);
+    assert!(matches!(
+        encrypt_item(&key, &too_large, hlc(1, 0, 1), None, &[]),
+        Err(CoreError::Malformed(_))
+    ));
+    // The size is that of the JSON, not of the text: a quote takes two bytes there.
+    let mut escaped = note_of(1_000);
+    escaped.notes = "\"".repeat(MAX_ITEM_PLAINTEXT_BYTES / 2);
+    assert!(matches!(
+        encrypt_item(&key, &escaped, hlc(1, 0, 1), None, &[]),
+        Err(CoreError::Malformed(_))
+    ));
+}
+
+#[test]
+fn a_blob_over_the_limit_is_refused_before_it_is_opened() {
+    let key = account_key();
+    let live = encrypt_item(&key, &login_item(1), hlc(1, 0, 1), None, &[]).unwrap();
+    let dead = tombstone(&key, uuid(1), hlc(1, 0, 1), None, &[]).unwrap();
+    for record in [live, dead] {
+        // At the limit it is opened, and found not to be authentic.
+        let mut e = record.clone();
+        e.blob.resize(MAX_ITEM_BLOB_BYTES, 0);
+        assert_eq!(verify_item(&key, &e), Err(CoreError::Decrypt));
+        assert_eq!(decrypt_item(&key, &e).unwrap_err(), CoreError::Decrypt);
+        e.blob.push(0);
+        assert!(matches!(
+            verify_item(&key, &e),
+            Err(CoreError::Malformed(_))
+        ));
+        assert!(matches!(
+            decrypt_item(&key, &e),
+            Err(CoreError::Malformed(_))
+        ));
     }
 }
 

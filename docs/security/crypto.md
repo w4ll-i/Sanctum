@@ -363,6 +363,11 @@ cannot be rewritten, and the `deleted` flag cannot be flipped. The item's own
 A folder is an item with a name and no data of its own. `folder_id` is the only
 parent link, for folders as for every other item.
 
+**Size.** `JSON(item)` is at most 16 MiB. `encrypt_item` refuses a larger item,
+and `decrypt_item` and `verify_item` refuse a blob over 16 MiB + 42 bytes before
+opening it. An importer that meets a larger item skips it with a warning, and
+moves what a skipped folder holds to that folder's parent.
+
 The records are authenticated with the account key, **not signed by a
 device**. Anyone who holds the account key can write any item or deletion.
 
@@ -408,6 +413,10 @@ key still works.
 stopping, or one such item blocks the rotation of the whole vault.
 
 Tests: `tests/vault.rs::a_folder_has_one_parent_link`,
+`tests/vault.rs::the_largest_item_is_16_mib_of_json`,
+`tests/vault.rs::a_blob_over_the_limit_is_refused_before_it_is_opened`,
+`tests/import.rs::an_item_too_large_to_be_saved_is_skipped_with_a_warning`,
+`tests/import.rs::what_a_skipped_folder_holds_moves_to_its_parent`,
 `tests/vault.rs::blob_swapped_between_items_fails`,
 `tests/vault.rs::blob_replayed_with_new_hlc_fails`,
 `tests/vault.rs::tampered_prev_hlc_fails_decrypt`,

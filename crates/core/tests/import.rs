@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use proptest::prelude::*;
 use sanctum_core::import::{import, import_sanctum_v1, ImportFormat, ImportResult};
-use sanctum_core::vault::{Item, ItemKind, LoginData};
-use sanctum_core::CoreError;
+use sanctum_core::sync::hlc::Hlc;
+use sanctum_core::vault::{encrypt_item, Item, ItemKind, LoginData, MAX_ITEM_PLAINTEXT_BYTES};
+use sanctum_core::{CoreError, SecretKey32};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -319,6 +320,82 @@ fn bitwarden_folders_become_folder_items() {
     assert_eq!(work.folder_id, None);
     assert_eq!(find(&result, "Acme Intranet").folder_id, Some(clients.id));
     assert_eq!(find(&result, "GitHub").folder_id, None);
+}
+
+/// Every item can be saved, and every `folder_id` leads to a folder of the import.
+fn assert_can_be_saved(result: &ImportResult) {
+    let key = SecretKey32::random();
+    let hlc = Hlc {
+        wall_ms: 1,
+        counter: 0,
+        device: sanctum_core::identity::DeviceId([1; 16]),
+    };
+    for item in &result.items {
+        encrypt_item(&key, item, hlc, None, &[]).expect("an item that can be saved");
+        folder_path(result, item);
+    }
+}
+
+fn skipped_as_too_large(result: &ImportResult) -> usize {
+    let warning = "items over 16 MiB not imported (count: ";
+    result
+        .warnings
+        .iter()
+        .find_map(|w| w.strip_prefix(warning)?.strip_suffix(')')?.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn an_item_too_large_to_be_saved_is_skipped_with_a_warning() {
+    let note = |name: &str, notes: String| json!({ "type": 2, "name": name, "notes": notes });
+    let data = json!({ "items": [
+        note("small", "s".into()),
+        note("large", "x".repeat(MAX_ITEM_PLAINTEXT_BYTES)),
+        // Under the limit as text, over it once a quote is written as two bytes.
+        note("quotes", "\"".repeat(MAX_ITEM_PLAINTEXT_BYTES / 2)),
+        note("almost", "x".repeat(MAX_ITEM_PLAINTEXT_BYTES - 1024)),
+    ] });
+    let result = run(ImportFormat::BitwardenJson, data.to_string().as_bytes());
+    let names: Vec<&str> = result.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["small", "almost"]);
+    assert_eq!(skipped_as_too_large(&result), 2, "{:?}", result.warnings);
+    assert_can_be_saved(&result);
+
+    // Nothing left: both warnings.
+    let data = json!({ "items": [note("large", "x".repeat(MAX_ITEM_PLAINTEXT_BYTES))] });
+    let result = run(ImportFormat::BitwardenJson, data.to_string().as_bytes());
+    assert!(result.items.is_empty());
+    assert_eq!(skipped_as_too_large(&result), 1);
+    assert!(result.warnings.iter().any(|w| w == "no items found"));
+}
+
+#[test]
+fn what_a_skipped_folder_holds_moves_to_its_parent() {
+    // KeePass groups have notes, so a folder too can be too large. Two of them, nested.
+    let notes = "x".repeat(MAX_ITEM_PLAINTEXT_BYTES);
+    let entry = |title: &str| {
+        format!("<Entry><String><Key>Title</Key><Value>{title}</Value></String></Entry>")
+    };
+    let xml = format!(
+        "<KeePassFile><Root><Group><Name>root</Name>\
+           <Group><Name>Work</Name>\
+             <Group><Name>Big</Name><Notes>{notes}</Notes>{}\
+               <Group><Name>Bigger</Name><Notes>{notes}</Notes>{}\
+                 <Group><Name>Kept</Name>{}</Group>\
+               </Group>\
+             </Group>\
+           </Group>\
+         </Group></Root></KeePassFile>",
+        entry("one"),
+        entry("two"),
+        entry("three")
+    );
+    let result = run(ImportFormat::KeePassXml, xml.as_bytes());
+    assert_eq!(skipped_as_too_large(&result), 2, "{:?}", result.warnings);
+    assert_eq!(folder_path(&result, find(&result, "one")), "Work");
+    assert_eq!(folder_path(&result, find(&result, "two")), "Work");
+    assert_eq!(folder_path(&result, find(&result, "three")), "Work/Kept");
+    assert_can_be_saved(&result);
 }
 
 #[test]

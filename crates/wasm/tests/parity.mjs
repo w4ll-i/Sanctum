@@ -224,6 +224,19 @@ throwsCode(() => Vault.unlock("not the password", bundle), "WrongPassword", "not
 throwsCode(() => Vault.create("pw", JSON.stringify({ m_kib: 8, t: 1, p: 1 })), "WeakKdfParams");
 throwsCode(() => vault.decryptItem(encrypted.replace('"deleted":false', '"deleted":true')), "Decrypt");
 
+// The largest item goes through both ways, and one byte more does not.
+{
+  const sized = (size) => {
+    const empty = Buffer.byteLength(JSON.stringify({ ...native.item, notes: "" }));
+    return JSON.stringify({ ...native.item, notes: "x".repeat(size - empty) });
+  };
+  const limit = 16 * 1024 * 1024;
+  const largest = sized(limit);
+  assert.equal(Buffer.byteLength(largest), limit);
+  assert.deepEqual(JSON.parse(vault.decryptItem(vault.encryptItem(largest, hlc))), JSON.parse(largest));
+  throwsCode(() => vault.encryptItem(sized(limit + 1), hlc), "Malformed");
+}
+
 // Size and shape checks. Error messages never quote the input.
 const marker = "s3cret-marker";
 for (const bad of [

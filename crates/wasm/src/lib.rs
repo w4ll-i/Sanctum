@@ -59,7 +59,9 @@ use sanctum_core::generator::{self, PassphraseOptions, PasswordOptions};
 use sanctum_core::import::{self, ImportFormat, ImportResult, MAX_INPUT_BYTES};
 use sanctum_core::kdf::KdfParams;
 use sanctum_core::sync::hlc::Hlc;
-use sanctum_core::vault::{decrypt_item, encrypt_item, EncryptedItem, Item};
+use sanctum_core::vault::{
+    decrypt_item, encrypt_item, EncryptedItem, Item, MAX_ITEM_PLAINTEXT_BYTES,
+};
 use sanctum_core::{pairing, CoreError};
 use serde::{Deserialize, Serialize};
 use std::hint::black_box;
@@ -79,9 +81,8 @@ use boundary::{
 const MAX_PASSWORD: usize = 64 * 1024;
 /// Bundle, KDF parameters, timestamps, generator options.
 const MAX_SMALL_JSON: usize = 4 * 1024;
-const MAX_ITEM_JSON: usize = 16 * 1024 * 1024;
-/// Above [`MAX_ITEM_JSON`] once sealed and base64-encoded.
-const MAX_ENCRYPTED_JSON: usize = 32 * 1024 * 1024;
+/// Above an item of [`MAX_ITEM_PLAINTEXT_BYTES`] once sealed and base64-encoded.
+const MAX_ENCRYPTED_JSON: usize = 2 * MAX_ITEM_PLAINTEXT_BYTES;
 const MAX_HIBP_BODY: usize = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -177,7 +178,7 @@ impl Vault {
     ) -> Result<JsString, JsValue> {
         scrubbed(|| -> Result<JsString, JsValue> {
             let open = self.opened()?;
-            let item: Item = parse_json(item_json, MAX_ITEM_JSON, "item")?;
+            let item: Item = parse_json(item_json, MAX_ITEM_PLAINTEXT_BYTES, "item")?;
             let hlc: Hlc = parse_json(hlc_json, MAX_SMALL_JSON, "timestamp")?;
             let prev_hlc: Option<Hlc> = prev_hlc_json
                 .map(|json| parse_json(&json, MAX_SMALL_JSON, "previous timestamp"))

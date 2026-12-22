@@ -56,6 +56,13 @@
 //! [`CoreError::Malformed`], when writing and when reading; it is checked before
 //! anything is sealed or opened.
 //!
+//! # Size
+//!
+//! The JSON of an item is at most [`MAX_ITEM_PLAINTEXT_BYTES`]: [`encrypt_item`]
+//! refuses a larger one before it allocates anything, and a blob over
+//! [`MAX_ITEM_BLOB_BYTES`] is refused before it is opened. So whatever can be
+//! saved can be read, and rotated, on every device.
+//!
 //! # Tombstones
 //!
 //! A deleted item is a *tombstone* ([`tombstone`]): it keeps its id and
@@ -75,7 +82,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::model::{Icon, Item, MAX_CUSTOM_ICON_BYTES};
-use crate::aead::{open, seal};
+use crate::aead::{open, seal, OVERHEAD};
 use crate::kdf::hkdf32;
 use crate::sync::hlc::Hlc;
 use crate::sync::merge::HISTORY_CAP;
@@ -84,6 +91,12 @@ use crate::{CoreError, SecretKey32};
 const BLOB_AAD_PREFIX: &[u8] = b"sanctum/v2/item";
 const KEY_AAD_PREFIX: &[u8] = b"sanctum/v2/itemkey";
 const TOMBSTONE_KEY_INFO: &[u8] = b"sanctum/v2/tombstone";
+
+/// The largest item, in bytes of JSON (the plaintext of a blob): 16 MiB.
+pub const MAX_ITEM_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+/// The largest [`EncryptedItem::blob`]: a sealed item of
+/// [`MAX_ITEM_PLAINTEXT_BYTES`].
+pub const MAX_ITEM_BLOB_BYTES: usize = MAX_ITEM_PLAINTEXT_BYTES + OVERHEAD;
 
 /// An encrypted vault item, as stored and synchronized.
 ///
@@ -124,7 +137,8 @@ pub struct EncryptedItem {
 /// # Errors
 ///
 /// [`CoreError::Malformed`] if the item has a custom icon larger than
-/// [`MAX_CUSTOM_ICON_BYTES`], if `prev_hlc` is not older than `hlc` (stamp edits
+/// [`MAX_CUSTOM_ICON_BYTES`] or takes more than [`MAX_ITEM_PLAINTEXT_BYTES`] as
+/// JSON, if `prev_hlc` is not older than `hlc` (stamp edits
 /// with [`edit_hlc`](crate::sync::merge::edit_hlc)), or if `merged` is not strictly ascending, has more
 /// than [`HISTORY_CAP`] entries, or has one that is not older than `hlc` or is
 /// `prev_hlc` (all checked before anything is encrypted).
@@ -218,8 +232,9 @@ pub fn tombstone(
 ///   `prev_hlc` is not older than its `hlc`, an authentic tombstone
 ///   that carries a wrapped key (that field is not authenticated) or content,
 ///   a live item with a missing or truncated key or blob, a blob too short to
-///   be an envelope.
+///   be an envelope, a blob over [`MAX_ITEM_BLOB_BYTES`] (not opened at all).
 pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), CoreError> {
+    check_blob_size(e)?;
     let aad = e.aad()?;
     if e.deleted {
         // Authenticate first, so that a forged deletion of a well-formed record (a live item whose
@@ -248,7 +263,8 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
 /// - [`CoreError::Malformed`] if `e` is a *genuine* tombstone (there is nothing
 ///   to decrypt: `Malformed("tombstone")`), if `prev_hlc` or `merged` is not
 ///   valid (see [`verify_item`]), if the unwrapped item key is not 32 bytes, if the
-///   decrypted content is not a valid item, or if the item inside carries a
+///   decrypted content is not a valid item, if the blob is over
+///   [`MAX_ITEM_BLOB_BYTES`] (not opened at all), or if the item inside carries a
 ///   different id than the envelope.
 /// - [`CoreError::Decrypt`] if authentication fails: wrong account key, or a
 ///   blob or key that was altered, moved to another item, or given another
@@ -262,6 +278,7 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
         verify_item(account_key, e)?;
         return Err(CoreError::Malformed("tombstone".into()));
     }
+    check_blob_size(e)?;
     let aad = e.aad()?;
     let item_key = unwrap_item_key(account_key, e)?;
     let json = open(&item_key, &e.blob, &aad)?;
@@ -400,6 +417,14 @@ fn check_prev(hlc: &Hlc, prev_hlc: Option<&Hlc>) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// `Malformed` for a blob that no accepted item can have.
+fn check_blob_size(e: &EncryptedItem) -> Result<(), CoreError> {
+    if e.blob.len() > MAX_ITEM_BLOB_BYTES {
+        return Err(CoreError::Malformed("encrypted item is too large".into()));
+    }
+    Ok(())
+}
+
 /// The number of entries of a valid `merged` list, `Malformed` for any other
 /// (the rules are in the module documentation).
 fn check_merged(hlc: &Hlc, prev_hlc: Option<&Hlc>, merged: &[Hlc]) -> Result<u8, CoreError> {
@@ -467,14 +492,24 @@ fn unwrap_item_key(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Secre
 /// size: growing a `Vec` while it holds secrets would leave abandoned, unwiped
 /// copies on the heap.
 fn item_to_json(item: &Item) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let failed = |_| CoreError::Malformed("item cannot be serialized".into());
-
-    let mut size = CountingWriter(0);
-    serde_json::to_writer(&mut size, item).map_err(failed)?;
-
-    let mut json = Zeroizing::new(Vec::with_capacity(size.0));
-    serde_json::to_writer(&mut *json, item).map_err(failed)?;
+    let size = json_size(item)?;
+    if size > MAX_ITEM_PLAINTEXT_BYTES {
+        return Err(CoreError::Malformed("item is larger than 16 MiB".into()));
+    }
+    let mut json = Zeroizing::new(Vec::with_capacity(size));
+    serde_json::to_writer(&mut *json, item).map_err(not_serialized)?;
     Ok(json)
+}
+
+/// The size of an item as JSON, measured without writing it anywhere.
+pub(crate) fn json_size(item: &Item) -> Result<usize, CoreError> {
+    let mut size = CountingWriter(0);
+    serde_json::to_writer(&mut size, item).map_err(not_serialized)?;
+    Ok(size.0)
+}
+
+fn not_serialized(_: serde_json::Error) -> CoreError {
+    CoreError::Malformed("item cannot be serialized".into())
 }
 
 /// An `io::Write` that only counts the bytes written to it.

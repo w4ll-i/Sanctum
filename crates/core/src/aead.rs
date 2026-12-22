@@ -33,6 +33,8 @@ const HEADER: [u8; 2] = [VERSION, ALG_XCHACHA20_POLY1305];
 const HEADER_LEN: usize = HEADER.len();
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
+/// How much longer an envelope is than its plaintext.
+pub(crate) const OVERHEAD: usize = HEADER_LEN + NONCE_LEN + TAG_LEN;
 
 /// Encrypts and authenticates `plaintext` under `key`, binding it to `aad`.
 ///

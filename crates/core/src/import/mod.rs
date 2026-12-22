@@ -6,6 +6,9 @@
 //! `created_ms == updated_ms == now_ms`. Folders are returned among the items,
 //! as [`ItemKind::Folder`].
 //!
+//! An item larger than [`MAX_ITEM_PLAINTEXT_BYTES`] could not be saved: it is
+//! skipped, with a warning. What a skipped folder holds moves to its parent.
+//!
 //! Nothing the model can hold is dropped or altered without a warning. Warnings
 //! name row or item numbers, column or field names and counts, never values.
 //!
@@ -25,7 +28,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use uuid::Uuid;
 
-use crate::vault::{CustomField, Item, ItemKind, PasswordHistoryEntry};
+use crate::vault::envelope::json_size;
+use crate::vault::{CustomField, Item, ItemKind, PasswordHistoryEntry, MAX_ITEM_PLAINTEXT_BYTES};
 use crate::CoreError;
 
 mod bitwarden;
@@ -315,7 +319,36 @@ impl Builder {
         }
     }
 
+    /// Drops the items that could not be saved. Done last, because a KeePass
+    /// folder gets its notes after it is made.
+    fn skip_too_large(&mut self) {
+        // The dropped folders, and the parent of each.
+        let mut dropped: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+        let before = self.items.len();
+        self.items.retain(|item| {
+            let fits = json_size(item).is_ok_and(|size| size <= MAX_ITEM_PLAINTEXT_BYTES);
+            if !fits && item.kind == ItemKind::Folder {
+                dropped.insert(item.id, item.folder_id);
+            }
+            fits
+        });
+        let skipped = before - self.items.len();
+        if skipped > 0 {
+            self.tally("items over 16 MiB not imported", skipped);
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        for item in &mut self.items {
+            // Ends: a folder is made after its parent, so there is no cycle.
+            while let Some(parent) = item.folder_id.and_then(|id| dropped.get(&id)) {
+                item.folder_id = *parent;
+            }
+        }
+    }
+
     fn finish(mut self) -> ImportResult {
+        self.skip_too_large();
         if self.items.is_empty() {
             self.warn("no items found");
         }
