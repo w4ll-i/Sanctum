@@ -6,19 +6,24 @@
 //! ```text
 //! account_key ──seal──▶ wrapped_item_key   AAD: b"sanctum/v2/itemkey" || id
 //! item_key    ──seal──▶ blob               AAD: b"sanctum/v2/item" || id || hlc
-//!                                               || prev_marker || deleted_byte
+//!                                               || prev_marker || merged_list
+//!                                               || deleted_byte
 //!                       (blob plaintext = the item as JSON)
 //! ```
 //!
 //! `id` is the item's 16 UUID bytes and `hlc` is [`Hlc::to_bytes`] (28 bytes).
 //! `prev_marker` is `0x00` when the item has no previous version, else `0x01`
-//! followed by the previous `hlc` (28 bytes). `deleted_byte` is `0x00` for a
-//! live item and `0x01` for a tombstone. So the AADs are exactly:
+//! followed by the previous `hlc` (28 bytes). `merged_list` is the number of
+//! entries of `merged` as one byte (0 to 20), followed by the 28 bytes of each
+//! in order. `deleted_byte` is `0x00` for a live item and `0x01` for a
+//! tombstone. Every part has a fixed length or announces it, so two different
+//! records never share an AAD. The AADs are exactly:
 //!
 //! - key: `b"sanctum/v2/itemkey" || id` (34 bytes)
-//! - blob: `b"sanctum/v2/item" || id || hlc || 0x00 || 0x00` (61 bytes) or
-//!   `... || hlc || 0x01 || prev_hlc || 0x00` (89 bytes) for a live item, with
-//!   a final `0x01` for a tombstone
+//! - blob: `b"sanctum/v2/item" || id || hlc || 0x00 || n || merged || 0x00`
+//!   (62 bytes plus 28 per merged entry) or
+//!   `... || hlc || 0x01 || prev_hlc || n || merged || 0x00` (90 bytes plus 28
+//!   per merged entry) for a live item, with a final `0x01` for a tombstone
 //!
 //! What the bindings buy:
 //!
@@ -27,13 +32,24 @@
 //! - A blob cannot be replayed under a newer (or any other) timestamp: it is
 //!   bound to the `hlc` it was written with, so an old version cannot be
 //!   passed off as the latest one.
-//! - The lineage (`prev_hlc`) cannot be rewritten, erased or invented by
-//!   whoever stores the data: it is part of the AAD, so faking or hiding a
-//!   conflict fails authentication.
+//! - The lineage (`prev_hlc` and `merged`) cannot be rewritten, erased or
+//!   invented by whoever stores the data: it is part of the AAD, so claiming
+//!   that a version follows or resolves another one fails authentication.
 //! - A live item cannot be declared deleted, nor a tombstone declared live:
 //!   `deleted` is part of the AAD too.
 //! - Rotating the account key re-encrypts every item as a *new version*
 //!   ([`reencrypt_item`]): fresh item key, fresh blob, a newer `hlc`.
+//!
+//! # The `merged` list
+//!
+//! A version follows the one it was made from (`prev_hlc`). When it also
+//! settles a conflict, `merged` names the other versions its author has seen
+//! and resolved (see [`unresolved_heads`](crate::sync::merge::unresolved_heads)).
+//! The list has a single valid form: strictly ascending (so without
+//! duplicates), at most [`HISTORY_CAP`] entries, each older than the version's
+//! own `hlc` and different from `prev_hlc`. Any other list is
+//! [`CoreError::Malformed`], when writing and when reading; it is checked before
+//! anything is sealed or opened.
 //!
 //! # Tombstones
 //!
@@ -57,6 +73,7 @@ use super::model::{Icon, Item, MAX_CUSTOM_ICON_BYTES};
 use crate::aead::{open, seal};
 use crate::kdf::hkdf32;
 use crate::sync::hlc::Hlc;
+use crate::sync::merge::HISTORY_CAP;
 use crate::{CoreError, SecretKey32};
 
 const BLOB_AAD_PREFIX: &[u8] = b"sanctum/v2/item";
@@ -74,6 +91,11 @@ pub struct EncryptedItem {
     /// Timestamp of the version this one replaced, if any. Authenticated (part
     /// of the blob's AAD).
     pub prev_hlc: Option<Hlc>,
+    /// The other versions this one knowingly resolves, besides `prev_hlc`:
+    /// empty for an ordinary edit. Authenticated (part of the blob's AAD); see
+    /// the module documentation for the only form accepted. Always present in
+    /// JSON, even when empty.
+    pub merged: Vec<Hlc>,
     /// `true` for a tombstone. Authenticated (part of the blob's AAD).
     pub deleted: bool,
     /// The item key, wrapped under the account key. Empty for a tombstone.
@@ -90,15 +112,22 @@ pub struct EncryptedItem {
 ///
 /// The envelope takes its id from `item.id`.
 ///
+/// `merged` is empty for an ordinary edit. To resolve a conflict, pass what
+/// [`unresolved_heads`](crate::sync::merge::unresolved_heads) returned, with the
+/// current version as `prev_hlc`.
+///
 /// # Errors
 ///
 /// [`CoreError::Malformed`] if the item has a custom icon larger than
-/// [`MAX_CUSTOM_ICON_BYTES`] (checked before anything is encrypted).
+/// [`MAX_CUSTOM_ICON_BYTES`], or if `merged` is not strictly ascending, has more
+/// than [`HISTORY_CAP`] entries, or has one that is not older than `hlc` or is
+/// `prev_hlc` (all checked before anything is encrypted).
 pub fn encrypt_item(
     account_key: &SecretKey32,
     item: &Item,
     hlc: Hlc,
     prev_hlc: Option<Hlc>,
+    merged: &[Hlc],
 ) -> Result<EncryptedItem, CoreError> {
     if let Some(Icon::Custom { data, .. }) = &item.icon {
         if data.len() > MAX_CUSTOM_ICON_BYTES {
@@ -108,19 +137,18 @@ pub fn encrypt_item(
         }
     }
 
+    let aad = blob_aad(&item.id, &hlc, prev_hlc.as_ref(), merged, false)?;
+
     let json = item_to_json(item)?;
     let item_key = SecretKey32::random();
-    let blob = seal(
-        &item_key,
-        &json,
-        &blob_aad(&item.id, &hlc, prev_hlc.as_ref(), false),
-    );
+    let blob = seal(&item_key, &json, &aad);
     let wrapped_item_key = seal(account_key, item_key.expose(), &key_aad(&item.id));
 
     Ok(EncryptedItem {
         id: item.id,
         hlc,
         prev_hlc,
+        merged: merged.to_vec(),
         deleted: false,
         wrapped_item_key,
         blob,
@@ -131,26 +159,31 @@ pub fn encrypt_item(
 ///
 /// It has no content and no item key (`wrapped_item_key` is empty). Its blob
 /// is an empty plaintext sealed under a key derived from `account_key`, bound
-/// to `id`, `hlc`, `prev_hlc` and `deleted = true`: without the account key
-/// nobody can build one that [`verify_item`] accepts.
+/// to `id`, `hlc`, `prev_hlc`, `merged` and `deleted = true`: without the
+/// account key nobody can build one that [`verify_item`] accepts.
+///
+/// `merged` is as for [`encrypt_item`]: a deletion can resolve a conflict too.
+///
+/// # Errors
+///
+/// [`CoreError::Malformed`] if `merged` is not valid (see [`encrypt_item`]).
 pub fn tombstone(
     account_key: &SecretKey32,
     id: Uuid,
     hlc: Hlc,
     prev_hlc: Option<Hlc>,
-) -> EncryptedItem {
-    EncryptedItem {
+    merged: &[Hlc],
+) -> Result<EncryptedItem, CoreError> {
+    let aad = blob_aad(&id, &hlc, prev_hlc.as_ref(), merged, true)?;
+    Ok(EncryptedItem {
         id,
         hlc,
         prev_hlc,
+        merged: merged.to_vec(),
         deleted: true,
         wrapped_item_key: Vec::new(),
-        blob: seal(
-            &tombstone_key(account_key),
-            b"",
-            &blob_aad(&id, &hlc, prev_hlc.as_ref(), true),
-        ),
-    }
+        blob: seal(&tombstone_key(account_key), b"", &aad),
+    })
 }
 
 /// Checks that `e` is authentic, without returning its content.
@@ -160,8 +193,9 @@ pub fn tombstone(
 /// - A tombstone: it has no wrapped key, and its blob authenticates under the
 ///   tombstone key with an empty plaintext.
 ///
-/// Either way `id`, `hlc`, `prev_hlc` and `deleted` are all covered: changing
-/// any of them, or fabricating the record without the account key, fails.
+/// Either way `id`, `hlc`, `prev_hlc`, `merged` and `deleted` are all covered:
+/// changing any of them, or fabricating the record without the account key,
+/// fails.
 ///
 /// # Errors
 ///
@@ -169,18 +203,21 @@ pub fn tombstone(
 ///   `deleted` flag on a live item), for a well-formed record: a structurally
 ///   broken blob (too short to be an envelope) gives `Malformed` before any
 ///   authentication can be attempted.
-/// - [`CoreError::Malformed`] for a structural problem: an authentic tombstone
+/// - [`CoreError::Malformed`] for a structural problem: a `merged` list that is
+///   not in its only valid form (see the module documentation; checked first,
+///   so whether or not the record is authentic), an authentic tombstone
 ///   that carries a wrapped key (that field is not authenticated) or content,
 ///   a live item with a missing or truncated key or blob, a blob too short to
 ///   be an envelope.
 pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), CoreError> {
+    let aad = e.aad()?;
     if e.deleted {
         // Authenticate first, so that a forged deletion of a well-formed record (a live item whose
         // flag was flipped, or a tombstone made without the key) is always reported as an
         // authentication failure, and the structural checks below only ever look at authentic data.
         // A structurally broken blob (too short to be an envelope) gives `Malformed` before any
         // authentication can be attempted.
-        let content = open(&tombstone_key(account_key), &e.blob, &e.aad())?;
+        let content = open(&tombstone_key(account_key), &e.blob, &aad)?;
         if !content.is_empty() {
             return Err(CoreError::Malformed("tombstone carries content".into()));
         }
@@ -189,7 +226,7 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
         }
     } else {
         let item_key = unwrap_item_key(account_key, e)?;
-        open(&item_key, &e.blob, &e.aad())?;
+        open(&item_key, &e.blob, &aad)?;
     }
     Ok(())
 }
@@ -199,13 +236,14 @@ pub fn verify_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<(), C
 /// # Errors
 ///
 /// - [`CoreError::Malformed`] if `e` is a *genuine* tombstone (there is nothing
-///   to decrypt: `Malformed("tombstone")`), if the unwrapped item key is not 32
-///   bytes, if the decrypted content is not a valid item, or if the item
-///   inside carries a different id than the envelope.
+///   to decrypt: `Malformed("tombstone")`), if `merged` is not valid (see
+///   [`verify_item`]), if the unwrapped item key is not 32 bytes, if the
+///   decrypted content is not a valid item, or if the item inside carries a
+///   different id than the envelope.
 /// - [`CoreError::Decrypt`] if authentication fails: wrong account key, or a
 ///   blob or key that was altered, moved to another item, or given another
-///   `hlc`, `prev_hlc` or `deleted` flag. A tombstone is authenticated before
-///   it is reported as one, so a forged deletion of a well-formed record is a
+///   `hlc`, `prev_hlc`, `merged` or `deleted` flag. A tombstone is
+///   authenticated before it is reported as one, so a forged deletion of a well-formed record is a
 ///   `Decrypt` failure, never `Malformed("tombstone")`. (A structurally broken
 ///   blob, too short to be an envelope, gives `Malformed` before any
 ///   authentication can be attempted.)
@@ -214,8 +252,9 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
         verify_item(account_key, e)?;
         return Err(CoreError::Malformed("tombstone".into()));
     }
+    let aad = e.aad()?;
     let item_key = unwrap_item_key(account_key, e)?;
-    let json = open(&item_key, &e.blob, &e.aad())?;
+    let json = open(&item_key, &e.blob, &aad)?;
 
     // A fixed message: serde_json errors can quote the offending value.
     let item: Item = serde_json::from_slice(&json)
@@ -254,11 +293,13 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
 /// Versions in an item's history stay sealed under the old key; handling them
 /// is up to the caller.
 ///
-/// Rotating an item that is *in conflict* clears its conflict flag: the rotated
-/// version follows `e` (`prev_hlc = Some(e.hlc)`), so the merge no longer sees
-/// concurrent edits, and the losing version stays in the history only. Callers
-/// must therefore surface and resolve conflicts *before* rotating, or the user
-/// is no longer told about them.
+/// The new version has an empty `merged` list: it follows `e` and resolves
+/// nothing. Rotating an item that is *in conflict* therefore leaves the conflict
+/// visible, as long as the losing version is still in the history. A device that
+/// has not received that version yet never will: it is sealed under the old key,
+/// so [`apply_remote_verified`](crate::sync::merge::apply_remote_verified) refuses
+/// it under the new one. Synchronize, and preferably resolve conflicts, *before*
+/// rotating.
 ///
 /// # Errors
 ///
@@ -282,13 +323,13 @@ pub fn reencrypt_item(
         if new_hlc <= e.hlc {
             return Err(not_newer());
         }
-        return Ok(tombstone(new, e.id, new_hlc, Some(e.hlc)));
+        return tombstone(new, e.id, new_hlc, Some(e.hlc), &[]);
     }
     let item = decrypt_item(old, e)?;
     if new_hlc <= e.hlc {
         return Err(not_newer());
     }
-    encrypt_item(new, &item, new_hlc, Some(e.hlc))
+    encrypt_item(new, &item, new_hlc, Some(e.hlc), &[])
 }
 
 // ---------------------------------------------------------------------------
@@ -296,11 +337,21 @@ pub fn reencrypt_item(
 // ---------------------------------------------------------------------------
 
 /// The AAD of every blob, live or tombstone, for sealing and opening alike:
-/// `b"sanctum/v2/item" || id || hlc || prev_marker || deleted_byte`, where
-/// `prev_marker` is `0x00` without a previous hlc, else `0x01 || prev_hlc`, and
-/// `deleted_byte` is `0x00` (live) or `0x01` (tombstone).
-fn blob_aad(id: &Uuid, hlc: &Hlc, prev_hlc: Option<&Hlc>, deleted: bool) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(BLOB_AAD_PREFIX.len() + 16 + Hlc::ENCODED_LEN * 2 + 2);
+/// `b"sanctum/v2/item" || id || hlc || prev_marker || merged_list ||
+/// deleted_byte` (see the module documentation).
+///
+/// Refuses an invalid `merged`, so that no record with one is written or read.
+fn blob_aad(
+    id: &Uuid,
+    hlc: &Hlc,
+    prev_hlc: Option<&Hlc>,
+    merged: &[Hlc],
+    deleted: bool,
+) -> Result<Vec<u8>, CoreError> {
+    let count = check_merged(hlc, prev_hlc, merged)?;
+
+    let mut aad =
+        Vec::with_capacity(BLOB_AAD_PREFIX.len() + 16 + Hlc::ENCODED_LEN * (2 + merged.len()) + 3);
     aad.extend_from_slice(BLOB_AAD_PREFIX);
     aad.extend_from_slice(id.as_bytes());
     aad.extend_from_slice(&hlc.to_bytes());
@@ -311,14 +362,46 @@ fn blob_aad(id: &Uuid, hlc: &Hlc, prev_hlc: Option<&Hlc>, deleted: bool) -> Vec<
             aad.extend_from_slice(&prev.to_bytes());
         }
     }
+    aad.push(count);
+    for entry in merged {
+        aad.extend_from_slice(&entry.to_bytes());
+    }
     aad.push(u8::from(deleted));
-    aad
+    Ok(aad)
+}
+
+/// The number of entries of a valid `merged` list, `Malformed` for any other
+/// (the rules are in the module documentation).
+fn check_merged(hlc: &Hlc, prev_hlc: Option<&Hlc>, merged: &[Hlc]) -> Result<u8, CoreError> {
+    let malformed = |why: &str| Err(CoreError::Malformed(format!("merged list {why}")));
+
+    let count = match u8::try_from(merged.len()) {
+        Ok(count) if merged.len() <= HISTORY_CAP => count,
+        _ => return malformed("is too long"),
+    };
+    if !merged.is_sorted_by(|a, b| a < b) {
+        return malformed("is not strictly ascending");
+    }
+    if merged.last().is_some_and(|newest| newest >= hlc) {
+        return malformed("has an entry that is not older than its version");
+    }
+    if prev_hlc.is_some_and(|prev| merged.contains(prev)) {
+        return malformed("repeats the previous version");
+    }
+    Ok(count)
 }
 
 impl EncryptedItem {
-    /// The blob AAD of this record as stored.
-    fn aad(&self) -> Vec<u8> {
-        blob_aad(&self.id, &self.hlc, self.prev_hlc.as_ref(), self.deleted)
+    /// The blob AAD of this record as stored; `Malformed` if its `merged` list
+    /// is not valid.
+    fn aad(&self) -> Result<Vec<u8>, CoreError> {
+        blob_aad(
+            &self.id,
+            &self.hlc,
+            self.prev_hlc.as_ref(),
+            &self.merged,
+            self.deleted,
+        )
     }
 }
 

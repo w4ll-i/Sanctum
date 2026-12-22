@@ -630,6 +630,34 @@ mod tests {
     }
 
     #[test]
+    fn recovery_wrap_key_known_answer() {
+        // HKDF-SHA-512(ikm = 00 01 .. 1f, no salt, info = "sanctum/v2/recovery"), computed with
+        // Python's hmac and hashlib.
+        let wrap_key = "aa3f7bd44ec6ca98dc811c1b03d29a3ccfdb9af357c2570948faac5ddf9ac008";
+        let wrap_key: [u8; 32] =
+            core::array::from_fn(|i| u8::from_str_radix(&wrap_key[2 * i..2 * i + 2], 16).unwrap());
+        let wrap_key = SecretKey32::from_bytes(wrap_key);
+        let code_bytes: [u8; 32] = core::array::from_fn(|i| i as u8);
+
+        // `recover` opens a wrap made under that key.
+        let account_key = SecretKey32::from_bytes([9; 32]);
+        let (mut bundle, account) = create_account("pw", KdfParams::MIN).unwrap();
+        bundle.recovery_wrapped_account_key = Some(seal(
+            &wrap_key,
+            account_key.expose(),
+            &recovery_aad(&bundle.account_id),
+        ));
+        let code = encode_recovery_code(&code_bytes);
+        let (_, recovered) = recover(&code, &bundle, "new", KdfParams::MIN).unwrap();
+        assert!(*recovered.account_key() == account_key);
+
+        // And `add_recovery_key` uses the same derivation, with the bytes of its own code.
+        let code = add_recovery_key(&account, &mut bundle);
+        let (_, recovered) = recover(&code, &bundle, "new", KdfParams::MIN).unwrap();
+        assert!(recovered.account_key() == account.account_key());
+    }
+
+    #[test]
     fn code_decoding_is_strict() {
         let zeros = "0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000";
         let zero_key = decode_recovery_code(zeros).expect("valid code");

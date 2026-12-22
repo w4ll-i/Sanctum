@@ -568,7 +568,7 @@ impl InviterAwaitingConfirm {
     /// `bundle`, and the whole of `devices` (its [`list_id`](DeviceList::list_id),
     /// [pinned root](DeviceList::pinned_root) and [operations](DeviceList::ops)).
     ///
-    /// `root` is [`devlist_root`](crate::account::devlist_root): ask the user for
+    /// `root` is [`devlist_root`]: ask the user for
     /// the master password again, derive it, call this, and drop it. The caller
     /// then shares the new operation (the last one of `devices`) with the other
     /// devices, as any other.

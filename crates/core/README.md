@@ -51,7 +51,7 @@ let note = Item {
     updated_ms: 0,
 };
 let mut clock = HlcClock::new(DeviceId([7; 16]));
-let stored = encrypt_item(account.account_key(), &note, clock.tick(1_000), None)?;
+let stored = encrypt_item(account.account_key(), &note, clock.tick(1_000), None, &[])?;
 
 // `bundle` and `stored` hold no plaintext and can be saved anywhere.
 let again = unlock("correct horse battery staple", &bundle)?;

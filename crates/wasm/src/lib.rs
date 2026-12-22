@@ -68,7 +68,9 @@ mod boundary;
 #[cfg(feature = "test-vectors")]
 mod test_vectors;
 
-use boundary::{bytes, core_error, error, json_string, millis, parse_json, secret, text};
+use boundary::{
+    bytes, core_error, error, json_string, millis, parse_json, parse_json_array, secret, text,
+};
 
 // Size limits, in bytes of UTF-8. Far above any legitimate value: they only
 // keep a hostile input from exhausting the 32-bit address space.
@@ -160,13 +162,16 @@ impl Vault {
     }
 
     /// Encrypts an item. `hlc_json` is the timestamp of this version,
-    /// `prev_hlc_json` that of the version it replaces, if any.
+    /// `prev_hlc_json` that of the version it replaces, if any. `merged_json` is
+    /// the array of the timestamps of the other versions it resolves, in
+    /// ascending order; leave it out for an ordinary edit.
     #[wasm_bindgen(js_name = encryptItem)]
     pub fn encrypt_item(
         &self,
         item_json: &JsString,
         hlc_json: &JsString,
         prev_hlc_json: Option<JsString>,
+        merged_json: Option<JsString>,
     ) -> Result<JsString, JsValue> {
         scrubbed(|| -> Result<JsString, JsValue> {
             let open = self.opened()?;
@@ -175,7 +180,11 @@ impl Vault {
             let prev_hlc: Option<Hlc> = prev_hlc_json
                 .map(|json| parse_json(&json, MAX_SMALL_JSON, "previous timestamp"))
                 .transpose()?;
-            let encrypted = encrypt_item(open.account.account_key(), &item, hlc, prev_hlc)
+            let merged: Vec<Hlc> = merged_json
+                .map(|json| parse_json_array(&json, MAX_SMALL_JSON, "merged timestamps"))
+                .transpose()?
+                .unwrap_or_default();
+            let encrypted = encrypt_item(open.account.account_key(), &item, hlc, prev_hlc, &merged)
                 .map_err(core_error)?;
             json_string(&encrypted)
         })

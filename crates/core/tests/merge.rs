@@ -1,5 +1,5 @@
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -7,8 +7,8 @@ use proptest::test_runner::TestRunner;
 use sanctum_core::identity::DeviceId;
 use sanctum_core::sync::hlc::{Hlc, HlcClock, MAX_DRIFT_MS};
 use sanctum_core::sync::merge::{
-    apply_local, apply_remote, apply_remote_verified, edit_hlc, ItemStore, MemoryStore,
-    MergeReport, StoredItem, HISTORY_CAP,
+    apply_local, apply_remote, apply_remote_verified, edit_hlc, unresolved_heads, ItemStore,
+    MemoryStore, MergeReport, StoredItem, HISTORY_CAP,
 };
 use sanctum_core::vault::{
     encrypt_item, reencrypt_item, tombstone, verify_item, EncryptedItem, Item, ItemKind,
@@ -47,6 +47,7 @@ fn raw(id: u128, hlc: Hlc, prev_hlc: Option<Hlc>, deleted: bool, tag: u8) -> Enc
         id: uuid(id),
         hlc,
         prev_hlc,
+        merged: Vec::new(),
         deleted,
         wrapped_item_key: Vec::new(),
         blob: vec![tag],
@@ -55,6 +56,14 @@ fn raw(id: u128, hlc: Hlc, prev_hlc: Option<Hlc>, deleted: bool, tag: u8) -> Enc
 
 fn live(id: u128, hlc: Hlc, prev_hlc: Option<Hlc>) -> EncryptedItem {
     raw(id, hlc, prev_hlc, false, 0)
+}
+
+/// A live version that also resolves `merged`.
+fn resolving(id: u128, hlc: Hlc, prev_hlc: Hlc, merged: Vec<Hlc>) -> EncryptedItem {
+    EncryptedItem {
+        merged,
+        ..live(id, hlc, Some(prev_hlc))
+    }
 }
 
 fn dead(id: u128, hlc: Hlc, prev_hlc: Option<Hlc>) -> EncryptedItem {
@@ -106,7 +115,7 @@ fn note(id: u128) -> Item {
 }
 
 fn sealed(id: u128, hlc: Hlc, prev_hlc: Option<Hlc>) -> EncryptedItem {
-    encrypt_item(&account_key(), &note(id), hlc, prev_hlc).expect("encrypts")
+    encrypt_item(&account_key(), &note(id), hlc, prev_hlc, &[]).expect("encrypts")
 }
 
 fn verified(
@@ -283,7 +292,7 @@ fn late_arrival_of_the_missing_version_clears_the_conflict() {
     let v2 = live(1, at(20), Some(v1.hlc));
     let v3 = live(1, at(30), Some(v2.hlc));
 
-    // v2 is not here yet: v3 does not follow the newest version we know.
+    // v2 is not here yet: nothing shows that v3 descends from v1.
     remote(&mut store, vec![v1, v3]);
     assert!(stored(&store, 1).conflict);
 
@@ -292,6 +301,187 @@ fn late_arrival_of_the_missing_version_clears_the_conflict() {
     assert!(!stored(&store, 1).conflict);
     assert_eq!(report.applied, vec![uuid(1)]);
     assert!(report.conflicts.is_empty());
+}
+
+/// Base v1. Device A, offline, writes v2 on top of it. Device B writes v3 on top of v1 too, then
+/// v4 on top of v3: nobody who wrote v3 or v4 has seen v2.
+fn outrun_edit() -> [EncryptedItem; 4] {
+    let v1 = live(1, at(10), None);
+    let v2 = live(1, hlc(20, 0, 1), Some(v1.hlc));
+    let v3 = live(1, hlc(30, 0, 2), Some(v1.hlc));
+    let v4 = live(1, hlc(40, 0, 2), Some(v3.hlc));
+    [v1, v2, v3, v4]
+}
+
+#[test]
+fn an_edit_outrun_by_two_sequential_edits_is_a_conflict() {
+    let [v1, v2, v3, v4] = outrun_edit();
+    let mut store = MemoryStore::new();
+
+    let report = remote(
+        &mut store,
+        vec![v1.clone(), v2.clone(), v3.clone(), v4.clone()],
+    );
+
+    let item = stored(&store, 1);
+    assert_eq!(item.current, v4);
+    assert_eq!(item.history, vec![v1, v2, v3]);
+    assert!(item.conflict, "v2 was never seen by the author of v4");
+    assert_eq!(
+        report.conflicts,
+        vec![uuid(1), uuid(1)],
+        "flagged when v3 arrives, and still when v4 does"
+    );
+}
+
+#[test]
+fn an_ordinary_edit_does_not_clear_a_conflict() {
+    let [v1, v2, v3, v4] = outrun_edit();
+    let mut store = MemoryStore::new();
+    remote(&mut store, vec![v1, v2.clone(), v3, v4.clone()]);
+
+    apply_local(&mut store, live(1, at(50), Some(v4.hlc)));
+    apply_local(&mut store, live(1, at(60), Some(at(50))));
+
+    let item = stored(&store, 1);
+    assert_eq!(item.current.hlc, at(60));
+    assert!(item.conflict, "nobody has looked at v2 yet");
+    assert_eq!(unresolved_heads(&item), vec![v2.hlc]);
+}
+
+#[test]
+fn naming_the_unresolved_heads_clears_the_conflict() {
+    let [v1, v2, v3, v4] = outrun_edit();
+    let mut store = MemoryStore::new();
+    remote(&mut store, vec![v1, v2.clone(), v3, v4.clone()]);
+    let heads = unresolved_heads(&stored(&store, 1));
+    assert_eq!(heads, vec![v2.hlc]);
+
+    let v5 = resolving(1, at(50), v4.hlc, heads);
+    let report = remote(&mut store, vec![v5.clone()]);
+
+    let item = stored(&store, 1);
+    assert_eq!(item.current, v5);
+    assert!(!item.conflict);
+    assert!(unresolved_heads(&item).is_empty());
+    assert!(report.conflicts.is_empty());
+
+    // An edit made on another device on top of v2, unknown to v5, is a new conflict.
+    let v6 = live(1, hlc(45, 0, 1), Some(v2.hlc));
+    remote(&mut store, vec![v6.clone()]);
+    assert!(stored(&store, 1).conflict);
+    assert_eq!(unresolved_heads(&stored(&store, 1)), vec![v6.hlc]);
+}
+
+#[test]
+fn a_deletion_can_resolve_a_conflict() {
+    let mut store = MemoryStore::new();
+    let mut clock = clock();
+    let base = sealed(1, at(10), None);
+    let left = sealed(1, hlc(20, 0, 1), Some(base.hlc));
+    let right = sealed(1, hlc(20, 0, 2), Some(base.hlc));
+    verified(&mut store, &mut clock, vec![base, left, right.clone()]);
+    let heads = unresolved_heads(&stored(&store, 1));
+
+    let gone = tombstone(&account_key(), uuid(1), at(30), Some(right.hlc), &heads).unwrap();
+    let report = verified(&mut store, &mut clock, vec![gone.clone()]);
+
+    assert_eq!(report.applied, vec![uuid(1)]);
+    assert_eq!(stored(&store, 1).current, gone);
+    assert!(!stored(&store, 1).conflict);
+}
+
+#[test]
+fn unresolved_heads_are_the_last_edits_of_each_unseen_line() {
+    // Next to v1 -> current: a line of three edits, a line of one, and a version that merged two
+    // others.
+    let v1 = live(1, at(10), None);
+    let line: Vec<_> = [(11, 10), (12, 11), (13, 12)]
+        .map(|(wall, prev)| live(1, at(wall), Some(at(prev))))
+        .into();
+    let single = live(1, at(14), Some(v1.hlc));
+    let (x, y) = (live(1, at(15), None), live(1, at(16), None));
+    let both = resolving(1, at(17), x.hlc, vec![y.hlc]);
+    let current = live(1, at(20), Some(v1.hlc));
+    let mut store = MemoryStore::new();
+    remote(&mut store, line);
+    remote(&mut store, vec![v1, single, x, y, both, current]);
+
+    assert_eq!(
+        unresolved_heads(&stored(&store, 1)),
+        vec![at(13), at(14), at(17)]
+    );
+}
+
+#[test]
+fn no_conflict_means_no_unresolved_head() {
+    let mut store = MemoryStore::new();
+    remote(&mut store, chain(1));
+    assert!(unresolved_heads(&stored(&store, 1)).is_empty());
+    remote(&mut store, chain(5));
+    assert!(!stored(&store, 1).conflict);
+    assert!(unresolved_heads(&stored(&store, 1)).is_empty());
+}
+
+#[test]
+fn a_gap_can_be_resolved_and_stays_so_when_the_missing_version_arrives() {
+    let versions = chain(4);
+    let mut store = MemoryStore::new();
+    // Version 3 is missing, so 4 leads nowhere: 1 and 2 read as unseen.
+    remote(
+        &mut store,
+        vec![
+            versions[0].clone(),
+            versions[1].clone(),
+            versions[3].clone(),
+        ],
+    );
+    assert_eq!(unresolved_heads(&stored(&store, 1)), vec![at(2)]);
+
+    remote(&mut store, vec![resolving(1, at(5), at(4), vec![at(2)])]);
+    assert!(!stored(&store, 1).conflict);
+    remote(&mut store, vec![versions[2].clone()]);
+    assert!(!stored(&store, 1).conflict);
+}
+
+#[test]
+fn forged_cycles_terminate_and_can_be_resolved() {
+    // Only the unverified path can see these: versions that name themselves, each other, or newer
+    // ones.
+    let mut looped = live(1, at(10), Some(at(10)));
+    looped.merged = vec![at(10), at(10)];
+    let mut a = live(1, at(11), Some(at(12)));
+    a.merged = vec![at(40), at(12)];
+    let b = live(1, at(12), Some(at(11)));
+    let mut current = live(1, at(20), Some(at(20)));
+    current.merged = vec![at(99), at(20)];
+    let mut store = MemoryStore::new();
+    remote(&mut store, vec![looped, a, b, current]);
+
+    let item = stored(&store, 1);
+    assert!(item.conflict);
+    assert_eq!(
+        unresolved_heads(&item),
+        vec![at(10), at(12)],
+        "a cycle is named once, by its newest version"
+    );
+
+    remote(
+        &mut store,
+        vec![resolving(1, at(30), at(20), vec![at(10), at(12)])],
+    );
+    assert!(!stored(&store, 1).conflict);
+
+    // A version older than a cycle, but descending from it, is its only head.
+    let (x, y) = (live(3, at(11), Some(at(12))), live(3, at(12), Some(at(11))));
+    let below = live(3, at(10), Some(at(11)));
+    remote(&mut store, vec![x, y, below, live(3, at(20), None)]);
+    assert_eq!(unresolved_heads(&stored(&store, 3)), vec![at(10)]);
+
+    // A cycle through the current version makes the others its ancestors.
+    remote(&mut store, vec![live(2, at(1), Some(at(2)))]);
+    remote(&mut store, vec![live(2, at(2), Some(at(1)))]);
+    assert!(!stored(&store, 2).conflict);
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +604,66 @@ fn a_version_older_than_the_whole_history_is_ignored() {
     assert_eq!(report.ignored, vec![uuid(1)]);
     assert!(report.applied.is_empty());
     assert_eq!(stored(&store, 1), before);
+}
+
+#[test]
+fn edits_over_a_skewed_version_overflow_the_history_without_a_conflict() {
+    // A version from a device whose clock is far ahead, then 30 edits made here with a sane
+    // clock: `edit_hlc` keeps each one newer than the one it follows.
+    let mut store = MemoryStore::new();
+    let mut mine = clock();
+    let first = live(1, at(NOW + 10 * MAX_DRIFT_MS), None);
+    apply_remote(&mut store, &mut mine, vec![first], NOW);
+    for n in 0..30 {
+        let current = stored(&store, 1).current.hlc;
+        let stamp = edit_hlc(&mut mine, Some(&current), NOW + n);
+        assert!(stamp > current);
+        apply_local(&mut store, live(1, stamp, Some(current)));
+        assert!(!stored(&store, 1).conflict);
+    }
+    assert_eq!(stored(&store, 1).history.len(), HISTORY_CAP);
+}
+
+#[test]
+fn a_version_older_than_the_one_it_follows_breaks_the_cap_guarantee() {
+    // The guarantee needs every version to be newer than those it follows. Here `odd` is stamped
+    // before the version it follows (something `edit_hlc` never does), and the next one follows
+    // `odd`. Once `odd` is dropped, the way to `ahead` is gone although `ahead` is still there.
+    let ahead = live(1, at(10), None);
+    let odd = live(1, at(1), Some(ahead.hlc));
+    let mut store = MemoryStore::new();
+    remote(&mut store, vec![ahead, odd.clone()]);
+    let mut prev = odd.hlc;
+    for wall in 11..30 {
+        remote(&mut store, vec![live(1, at(wall), Some(prev))]);
+        prev = at(wall);
+        assert!(!stored(&store, 1).conflict);
+    }
+
+    remote(&mut store, vec![live(1, at(30), Some(prev))]);
+
+    let item = stored(&store, 1);
+    assert_eq!(item.history.len(), HISTORY_CAP);
+    assert!(!hlcs(&item.history).contains(&odd.hlc));
+    assert!(item.conflict);
+    assert_eq!(unresolved_heads(&item), vec![at(10)]);
+}
+
+#[test]
+fn an_unseen_edit_pushed_out_of_the_history_is_no_longer_reported() {
+    let mut store = MemoryStore::new();
+    remote(&mut store, chain(5));
+    // Concurrent with version 3.
+    remote(&mut store, vec![live(1, hlc(3, 0, 2), Some(at(2)))]);
+    let mut prev = at(5);
+    for wall in 6..=23 {
+        remote(&mut store, vec![live(1, at(wall), Some(prev))]);
+        prev = at(wall);
+        assert!(stored(&store, 1).conflict, "{wall}");
+    }
+    // 20 versions are now newer than the stray edit, not counting the current one.
+    remote(&mut store, vec![live(1, at(24), Some(prev))]);
+    assert!(!stored(&store, 1).conflict);
 }
 
 // ---------------------------------------------------------------------------
@@ -630,8 +880,8 @@ fn valid_items_applied_by_verified_merge() {
     let mut store = MemoryStore::new();
     let mut clock = clock();
     let v1 = sealed(1, at(10), None);
-    let v2 = encrypt_item(&account_key(), &note(1), at(20), Some(v1.hlc)).unwrap();
-    let gone = tombstone(&account_key(), uuid(2), at(15), None);
+    let v2 = encrypt_item(&account_key(), &note(1), at(20), Some(v1.hlc), &[]).unwrap();
+    let gone = tombstone(&account_key(), uuid(2), at(15), None, &[]).unwrap();
 
     let report = verified(
         &mut store,
@@ -657,7 +907,7 @@ fn forged_tombstone_is_rejected_by_verified_merge() {
     let clock_before = clock.last();
 
     // A server (or anyone without the account key) deletes the item in the future.
-    let forged = tombstone(&other_key(), uuid(1), at(20), Some(real.hlc));
+    let forged = tombstone(&other_key(), uuid(1), at(20), Some(real.hlc), &[]).unwrap();
     let report = verified(&mut store, &mut clock, vec![forged]);
 
     assert_eq!(report.rejected, vec![uuid(1)]);
@@ -705,7 +955,7 @@ fn tampered_item_is_rejected() {
     let mut rewritten_lineage = sealed(5, at(10), None);
     rewritten_lineage.prev_hlc = Some(at(1));
 
-    let wrong_account = encrypt_item(&other_key(), &note(6), at(10), None).unwrap();
+    let wrong_account = encrypt_item(&other_key(), &note(6), at(10), None, &[]).unwrap();
 
     let report = verified(
         &mut store,
@@ -732,7 +982,7 @@ fn verified_merge_keeps_the_good_records_of_a_mixed_batch() {
     let mut store = MemoryStore::new();
     let mut clock = clock();
     let good = sealed(1, at(10), None);
-    let forged = tombstone(&other_key(), uuid(2), at(10), None);
+    let forged = tombstone(&other_key(), uuid(2), at(10), None, &[]).unwrap();
     let also_good = sealed(3, at(10), None);
 
     let report = verified(
@@ -794,11 +1044,11 @@ fn key_b() -> SecretKey32 {
 fn rotation_versions_win_and_converge() {
     let (a, b) = (account_key(), key_b());
     // Three items under key A: one edited twice, one untouched, one deleted.
-    let v1 = encrypt_item(&a, &note(1), at(10), None).unwrap();
-    let v2 = encrypt_item(&a, &note(1), at(20), Some(v1.hlc)).unwrap();
-    let only = encrypt_item(&a, &note(2), at(10), None).unwrap();
-    let before = encrypt_item(&a, &note(3), at(10), None).unwrap();
-    let gone = tombstone(&a, uuid(3), at(30), Some(before.hlc));
+    let v1 = encrypt_item(&a, &note(1), at(10), None, &[]).unwrap();
+    let v2 = encrypt_item(&a, &note(1), at(20), Some(v1.hlc), &[]).unwrap();
+    let only = encrypt_item(&a, &note(2), at(10), None, &[]).unwrap();
+    let before = encrypt_item(&a, &note(3), at(10), None, &[]).unwrap();
+    let gone = tombstone(&a, uuid(3), at(30), Some(before.hlc), &[]).unwrap();
     let old_versions = vec![v1, v2.clone(), only.clone(), before, gone.clone()];
 
     let mut first = MemoryStore::new();
@@ -840,17 +1090,40 @@ fn rotation_versions_win_and_converge() {
 }
 
 #[test]
+fn rotation_keeps_a_pending_conflict_visible() {
+    let (a, b) = (account_key(), key_b());
+    let base = sealed(1, at(10), None);
+    let left = sealed(1, hlc(20, 0, 1), Some(base.hlc));
+    let right = sealed(1, hlc(20, 0, 2), Some(base.hlc));
+    let mut store = MemoryStore::new();
+    verified(
+        &mut store,
+        &mut clock(),
+        vec![base, left.clone(), right.clone()],
+    );
+    assert!(stored(&store, 1).conflict);
+
+    let rotated = reencrypt_item(&a, &b, &right, at(100)).unwrap();
+    apply_remote_verified(&mut store, &mut clock(), &b, vec![rotated.clone()], NOW);
+
+    let item = stored(&store, 1);
+    assert_eq!(item.current, rotated);
+    assert!(item.conflict);
+    assert_eq!(unresolved_heads(&item), vec![left.hlc]);
+}
+
+#[test]
 fn a_record_sealed_under_the_old_key_is_rejected_after_rotation() {
     let (a, b) = (account_key(), key_b());
-    let old = encrypt_item(&a, &note(1), at(10), None).unwrap();
+    let old = encrypt_item(&a, &note(1), at(10), None, &[]).unwrap();
     let mut store = MemoryStore::new();
     apply_remote_verified(&mut store, &mut clock(), &a, vec![old.clone()], NOW);
     let rotated = reencrypt_item(&a, &b, &old, at(100)).unwrap();
     apply_remote_verified(&mut store, &mut clock(), &b, vec![rotated.clone()], NOW);
 
     // A revoked device, still holding key A, pushes a newer edit and a deletion.
-    let stale_edit = encrypt_item(&a, &note(1), at(200), Some(rotated.hlc)).unwrap();
-    let stale_delete = tombstone(&a, uuid(1), at(201), Some(rotated.hlc));
+    let stale_edit = encrypt_item(&a, &note(1), at(200), Some(rotated.hlc), &[]).unwrap();
+    let stale_delete = tombstone(&a, uuid(1), at(201), Some(rotated.hlc), &[]).unwrap();
     let report = apply_remote_verified(
         &mut store,
         &mut clock(),
@@ -964,8 +1237,29 @@ struct Draft {
     counter: u32,
     device: u8,
     deleted: bool,
-    /// Which earlier version of the same item this one follows (modulo how many there are).
+    /// Which version of the same item this one follows (modulo how many there are; 0 is the
+    /// newest one it may follow).
     follows: Option<usize>,
+    merges: Merges,
+}
+
+/// Which other versions of the same item a generated version resolves.
+#[derive(Debug, Clone)]
+enum Merges {
+    /// Chosen like `Draft::follows`.
+    Some(Vec<usize>),
+    /// The newest ones it may name, as many as allowed.
+    All,
+}
+
+/// Which versions a generated one may follow or merge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Links {
+    /// Only older ones, and `merged` lists that are valid: what honest devices write.
+    Honest,
+    /// Any, itself included: cycles, unsorted lists, repetitions. What the unverified path may
+    /// receive.
+    Any,
 }
 
 fn arb_draft() -> impl Strategy<Value = Draft> {
@@ -976,50 +1270,77 @@ fn arb_draft() -> impl Strategy<Value = Draft> {
         0u32..3,
         1u8..4,
         prop::bool::weighted(0.2),
-        prop::option::weighted(0.8, 0usize..64),
+        prop::option::weighted(0.9, prop_oneof![3 => Just(0usize), 1 => 0usize..64]),
+        prop_oneof![
+            6 => Just(Merges::Some(Vec::new())),
+            2 => prop::collection::vec(0usize..64, 1..4).prop_map(Merges::Some),
+            2 => Just(Merges::All),
+        ],
     )
-        .prop_map(|(item, wall_ms, counter, device, deleted, follows)| Draft {
-            item,
-            wall_ms,
-            counter,
-            device,
-            deleted,
-            follows,
-        })
+        .prop_map(
+            |(item, wall_ms, counter, device, deleted, follows, merges)| Draft {
+                item,
+                wall_ms,
+                counter,
+                device,
+                deleted,
+                follows,
+                merges,
+            },
+        )
 }
 
-/// Turns drafts into versions whose `prev_hlc` points at an earlier version of the same item:
-/// chains, forks (two versions following the same one: concurrent edits), tombstones in the
-/// middle of a chain, duplicated hlcs (some with different content). Up to 90 versions over 3
-/// items, most of them on the first: enough to overflow the history of an item.
-fn build(drafts: &[Draft]) -> Vec<EncryptedItem> {
+/// Turns drafts into versions linked to other versions of the same item through `prev_hlc` and
+/// `merged`: chains, forks (concurrent edits), resolutions, tombstones in the middle of a chain
+/// and, with `Links::Any`, duplicated hlcs (some with different content) and cycles. Up to 90
+/// versions over 3 items, most of them on the first: enough to overflow the history of an item.
+fn build(drafts: &[Draft], links: Links) -> Vec<EncryptedItem> {
+    let stamp = |draft: &Draft| hlc(draft.wall_ms, draft.counter, draft.device);
     let mut versions: Vec<EncryptedItem> = Vec::new();
     for draft in drafts {
-        let id = uuid(u128::from(draft.item) + 1);
-        let earlier: Vec<Hlc> = versions
+        let id = u128::from(draft.item) + 1;
+        let own = stamp(draft);
+        if links == Links::Honest && versions.iter().any(|v| (v.id, v.hlc) == (uuid(id), own)) {
+            continue;
+        }
+        let candidates: BTreeSet<Hlc> = drafts
             .iter()
-            .filter(|v| v.id == id)
-            .map(|v| v.hlc)
+            .filter(|other| other.item == draft.item)
+            .map(stamp)
+            .filter(|h| links == Links::Any || *h < own)
             .collect();
-        let prev_hlc = draft
-            .follows
-            .filter(|_| !earlier.is_empty())
-            .map(|k| earlier[k % earlier.len()]);
-        let version_hlc = hlc(draft.wall_ms, draft.counter, draft.device);
+        let candidates: Vec<Hlc> = candidates.into_iter().rev().collect();
+        let pick = |k: &usize| candidates.get(k % candidates.len().max(1)).copied();
+        let prev_hlc = draft.follows.as_ref().and_then(pick);
+        let mut merged: Vec<Hlc> = match &draft.merges {
+            Merges::Some(picks) => picks.iter().filter_map(pick).collect(),
+            Merges::All => candidates.clone(),
+        };
+        if links == Links::Honest {
+            merged.retain(|h| Some(*h) != prev_hlc);
+            merged.truncate(HISTORY_CAP);
+            merged.sort();
+            merged.dedup();
+        }
         // The blob stands for the content: a deletion and a live edit never share it.
-        versions.push(raw(
-            u128::from(draft.item) + 1,
-            version_hlc,
-            prev_hlc,
-            draft.deleted,
-            u8::from(draft.deleted) + 2 * draft.device,
-        ));
+        let tag = u8::from(draft.deleted) + 2 * draft.device;
+        versions.push(EncryptedItem {
+            merged,
+            ..raw(id, own, prev_hlc, draft.deleted, tag)
+        });
     }
     versions
 }
 
+fn arb_versions_with(links: Links) -> impl Strategy<Value = Vec<EncryptedItem>> {
+    prop::collection::vec(arb_draft(), 1..90).prop_map(move |drafts| build(&drafts, links))
+}
+
 fn arb_versions() -> impl Strategy<Value = Vec<EncryptedItem>> {
-    prop::collection::vec(arb_draft(), 1..90).prop_map(|drafts| build(&drafts))
+    prop_oneof![
+        arb_versions_with(Links::Honest),
+        arb_versions_with(Links::Any),
+    ]
 }
 
 /// The versions, and a second, differently shuffled copy of the same versions.
@@ -1043,7 +1364,7 @@ fn state(store: &MemoryStore, id: Uuid) -> Option<State> {
 /// What the state of item `id` has to be once `delivered` has been merged, worked out from the
 /// set of versions alone, with none of the merge code: one version per hlc (the greater
 /// serialization when two differ), the newest `HISTORY_CAP + 1` of them, the last of which is
-/// current.
+/// current, and a conflict if one of them is not among the ancestors of the current one.
 fn expected(delivered: &[EncryptedItem], id: Uuid) -> Option<State> {
     let json = |e: &EncryptedItem| serde_json::to_vec(e).unwrap();
     let mut by_hlc: BTreeMap<Hlc, EncryptedItem> = BTreeMap::new();
@@ -1062,10 +1383,37 @@ fn expected(delivered: &[EncryptedItem], id: Uuid) -> Option<State> {
     let mut newest_first = by_hlc.into_values().rev().take(HISTORY_CAP + 1);
     let current = newest_first.next()?;
     let history: Vec<EncryptedItem> = newest_first.rev().collect();
-    let conflict = history
-        .last()
-        .is_some_and(|newest| current.prev_hlc != Some(newest.hlc));
+    let known = ancestors(history.iter().chain([&current]), current.hlc);
+    let conflict = history.iter().any(|v| !known.contains(&v.hlc));
     Some((current, history, conflict))
+}
+
+/// `from` and everything it descends from among `versions`, by the definition: starting with
+/// `from`, add any version that one already in the set names as `prev_hlc` or in `merged`, until
+/// there is nothing to add.
+fn ancestors<'a>(
+    versions: impl IntoIterator<Item = &'a EncryptedItem>,
+    from: Hlc,
+) -> BTreeSet<Hlc> {
+    let versions: Vec<&EncryptedItem> = versions.into_iter().collect();
+    let mut known = BTreeSet::from([from]);
+    loop {
+        let more: Vec<Hlc> = versions
+            .iter()
+            .map(|v| v.hlc)
+            .filter(|h| !known.contains(h))
+            .filter(|h| {
+                versions.iter().any(|child| {
+                    known.contains(&child.hlc)
+                        && (child.prev_hlc == Some(*h) || child.merged.contains(h))
+                })
+            })
+            .collect();
+        if more.is_empty() {
+            return known;
+        }
+        known.extend(more);
+    }
 }
 
 /// Every version a store holds: the current one and the history of each of its items.
@@ -1104,6 +1452,30 @@ fn the_generator_often_overflows_the_history() {
         overflowing * 10 >= total * 3,
         "only {overflowing} of {total} scenarios overflow the history"
     );
+}
+
+#[test]
+fn the_generators_produce_conflicts_and_their_absence() {
+    // Among histories that are full, the hardest case: at least 10% of each kind.
+    for links in [Links::Honest, Links::Any] {
+        let strategy = arb_versions_with(links);
+        let mut runner = TestRunner::deterministic();
+        let (mut with, mut without) = (0, 0);
+        for _ in 0..300 {
+            let versions = strategy.new_tree(&mut runner).unwrap().current();
+            match expected(&versions, uuid(1)) {
+                Some((_, history, conflict)) if history.len() == HISTORY_CAP => {
+                    *(if conflict { &mut with } else { &mut without }) += 1;
+                }
+                _ => {}
+            }
+        }
+        let total = with + without;
+        assert!(
+            total >= 90 && with * 10 >= total && without * 10 >= total,
+            "{links:?}: {with} with a conflict, {without} without"
+        );
+    }
 }
 
 #[test]
@@ -1188,5 +1560,94 @@ proptest! {
         prop_assert_eq!(report.ignored.len(), versions.len());
         let after: Vec<_> = (1..=3u128).map(|n| store.get(&uuid(n))).collect();
         prop_assert_eq!(snapshot, after);
+    }
+
+    #[test]
+    fn unresolved_heads_match_their_definition(
+        versions in arb_versions_with(Links::Honest),
+    ) {
+        let mut store = MemoryStore::new();
+        apply_remote(&mut store, &mut clock(), versions, NOW);
+        for item in (1..=3u128).filter_map(|n| store.get(&uuid(n))) {
+            let all: Vec<&EncryptedItem> = item.history.iter().chain([&item.current]).collect();
+            let seen = ancestors(all.iter().copied(), item.current.hlc);
+            let unseen: Vec<Hlc> = hlcs(&item.history)
+                .into_iter()
+                .filter(|h| !seen.contains(h))
+                .collect();
+            let want: Vec<Hlc> = unseen
+                .iter()
+                .filter(|h| {
+                    !unseen
+                        .iter()
+                        .any(|other| other != *h && ancestors(all.iter().copied(), *other).contains(h))
+                })
+                .copied()
+                .collect();
+            prop_assert_eq!(unresolved_heads(&item), want);
+        }
+    }
+
+    #[test]
+    fn naming_the_unresolved_heads_always_clears_the_conflict(
+        versions in arb_versions_with(Links::Honest),
+    ) {
+        let mut store = MemoryStore::new();
+        let mut clock = clock();
+        apply_remote(&mut store, &mut clock, versions, NOW);
+        for n in 1..=3u128 {
+            let Some(before) = store.get(&uuid(n)) else { continue };
+            let heads = unresolved_heads(&before);
+            prop_assert_eq!(before.conflict, !heads.is_empty());
+
+            // The list is one that `encrypt_item` accepts.
+            let prev = before.current.hlc;
+            let stamp = edit_hlc(&mut clock, Some(&prev), NOW);
+            let version = encrypt_item(&account_key(), &note(n), stamp, Some(prev), &heads);
+            apply_local(&mut store, version.unwrap());
+
+            let after = stored(&store, n);
+            prop_assert!(!after.conflict);
+            prop_assert!(unresolved_heads(&after).is_empty());
+        }
+    }
+
+    #[test]
+    fn heads_cover_every_unseen_version_whatever_the_links(
+        versions in arb_versions_with(Links::Any),
+    ) {
+        let mut store = MemoryStore::new();
+        apply_remote(&mut store, &mut clock(), versions, NOW);
+        for item in (1..=3u128).filter_map(|n| store.get(&uuid(n))) {
+            let all: Vec<&EncryptedItem> = item.history.iter().chain([&item.current]).collect();
+            let heads = unresolved_heads(&item);
+            prop_assert_eq!(item.conflict, !heads.is_empty());
+            let mut covered = ancestors(all.iter().copied(), item.current.hlc);
+            for head in &heads {
+                prop_assert!(!covered.contains(head));
+            }
+            for head in &heads {
+                let line = ancestors(all.iter().copied(), *head);
+                prop_assert!(heads.iter().all(|h| h == head || !line.contains(h)));
+                covered.extend(line);
+            }
+            prop_assert!(hlcs(&item.history).iter().all(|h| covered.contains(h)));
+        }
+    }
+
+    #[test]
+    fn dropping_old_versions_never_creates_a_conflict(
+        versions in arb_versions_with(Links::Honest),
+    ) {
+        // The flag of the capped item is what the kept versions would give with nothing dropped:
+        // whatever is unreachable now was unreachable all along.
+        let mut store = MemoryStore::new();
+        apply_remote(&mut store, &mut clock(), versions.clone(), NOW);
+        for item in (1..=3u128).filter_map(|n| store.get(&uuid(n))) {
+            let everything = versions.iter().filter(|v| v.id == item.current.id);
+            let seen = ancestors(everything, item.current.hlc);
+            let unseen = hlcs(&item.history).iter().any(|h| !seen.contains(h));
+            prop_assert_eq!(item.conflict, unseen);
+        }
     }
 }

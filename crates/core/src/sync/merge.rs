@@ -10,13 +10,11 @@
 //! - `current` is the version with the greatest `hlc`. The `HISTORY_CAP`
 //!   versions just before it, oldest first, are the `history`. Anything older is
 //!   dropped.
-//! - `conflict` is set when the history is not empty and `current` does not
-//!   follow the newest version of the history, that is when
-//!   `current.prev_hlc != Some(newest history hlc)`. In other words: the latest
-//!   edit was made without knowing about the version just before it, so two
-//!   devices edited concurrently, and the loser is kept in the history so that
-//!   nothing is lost. The flag clears by itself if the missing version shows up
-//!   later and turns out to be the one that `current` follows.
+//! - `conflict` is set when some version of the history is not an *ancestor* of
+//!   `current`, that is, cannot be reached from it by following `prev_hlc` and
+//!   `merged` from version to version. The author of `current` then never saw
+//!   that version: two devices edited concurrently, and the loser is kept in the
+//!   history so that nothing is lost.
 //! - Deleting is a version like any other (a tombstone): a later edit
 //!   resurrects the item, a later deletion deletes it.
 //! - Honest devices never produce two different records with the same `hlc`
@@ -29,6 +27,28 @@
 //! Dropping the oldest versions keeps the merge order-independent: keeping the
 //! newest 21 versions of a set is the same as keeping the newest 21 of the
 //! newest 21 of a part of it.
+//!
+//! # Conflicts
+//!
+//! - **Resolving.** An ordinary edit follows `current` only, so it does not
+//!   clear the flag. A version that resolves the conflict has `prev_hlc` set to
+//!   the current version and `merged` set to [`unresolved_heads`].
+//! - **Gaps.** A link to a version that is not in the stored item leads nowhere,
+//!   so what lies behind it counts as unseen: a missing version reads as a
+//!   conflict until it arrives. That errs on the side of telling the user. It
+//!   also means that a device has to be sent the versions it missed, not only
+//!   the newest one ([`ItemStore::changed_since`] hands out current versions
+//!   only), or the flag stays on.
+//! - **The cap.** Dropping the oldest versions never raises the flag by itself:
+//!   every version is newer than those it follows (that is what [`edit_hlc`]
+//!   is for, skewed clocks included), so all the versions on the way from
+//!   `current` to a kept one are newer than it and are kept too. It would not
+//!   hold for a version stamped older than the one it follows, which nothing
+//!   here refuses. Dropping can *clear* the flag: an unseen edit that 20 newer
+//!   versions have pushed out is gone, and no longer reported.
+//! - Links are data: on the unverified relay path they can be forged, even into
+//!   a cycle. Following them always ends, so this only affects what the flag
+//!   says.
 //!
 //! # Who calls what
 //!
@@ -43,7 +63,7 @@
 //!   [`edit_hlc`].
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
@@ -64,8 +84,9 @@ pub struct StoredItem {
     /// The versions just before `current`, at most [`HISTORY_CAP`], sorted by
     /// `hlc` ascending.
     pub history: Vec<EncryptedItem>,
-    /// `true` when `current` does not follow the newest version of the history
-    /// (concurrent edits; see the module documentation).
+    /// `true` when a version of the history is not an ancestor of `current`
+    /// (concurrent edits; see the module documentation). Cleared by a version
+    /// that lists [`unresolved_heads`] as `merged`.
     pub conflict: bool,
     /// Position of the last change of `current` in this store's own change
     /// sequence (see [`ItemStore::next_seq`]). Local to the store: it is not
@@ -211,6 +232,25 @@ pub fn edit_hlc(clock: &mut HlcClock, current: Option<&Hlc>, now_ms: u64) -> Hlc
     after_current
 }
 
+/// The versions of the history that a new version has to name in `merged`, with
+/// `prev_hlc` set to the current version, to resolve the conflict of `stored`.
+/// Empty exactly when there is no conflict.
+///
+/// They are the versions `current` does not descend from, without those that
+/// another of them already descends from: the last edit of each concurrent
+/// line. Sorted ascending and at most [`HISTORY_CAP`], as
+/// [`encrypt_item`](crate::vault::encrypt_item) and
+/// [`tombstone`](crate::vault::tombstone) require.
+///
+/// Show the user the content of these versions before resolving: listing one
+/// says that it has been taken into account.
+///
+/// If forged links form a cycle of versions that descend from each other, the
+/// newest of them stands for all.
+pub fn unresolved_heads(stored: &StoredItem) -> Vec<Hlc> {
+    heads(&stored.current, &stored.history)
+}
+
 /// Merges a version this device just wrote (stamped with [`edit_hlc`]).
 ///
 /// It follows the very same rules as [`apply_remote`]; the clock is not
@@ -246,10 +286,10 @@ pub fn apply_remote(
 ///
 /// This is what a client must call. A record that does not authenticate (a
 /// forged deletion, a blob or key that was altered or moved to another item, a
-/// rewritten `hlc`, `prev_hlc` or `deleted`, a record of another account) goes
-/// to [`MergeReport::rejected`] and is dropped: it does not reach the store and
-/// does not move the clock. The others are merged exactly as by
-/// [`apply_remote`].
+/// rewritten `hlc`, `prev_hlc`, `merged` or `deleted`, a record of another
+/// account) or whose `merged` list is not valid goes to
+/// [`MergeReport::rejected`] and is dropped: it does not reach the store and does
+/// not move the clock. The others are merged exactly as by [`apply_remote`].
 ///
 /// Authentication tells that a record is genuine, not that it is recent: an
 /// authentic old version is merged like any other and simply lands in the
@@ -322,9 +362,7 @@ fn merge_one(store: &mut impl ItemStore, incoming: EncryptedItem) -> Outcome {
         // Unreachable: `versions` holds at least the incoming record.
         return Outcome::Ignored;
     };
-    let conflict = history
-        .last()
-        .is_some_and(|newest| current.prev_hlc != Some(newest.hlc));
+    let conflict = !heads(&current, &history).is_empty();
 
     let local_seq = match &existing {
         Some(old)
@@ -371,6 +409,49 @@ fn resolve(mut versions: Vec<EncryptedItem>) -> Option<(EncryptedItem, Vec<Encry
     let excess = distinct.len().saturating_sub(HISTORY_CAP);
     distinct.drain(..excess);
     Some((current, distinct))
+}
+
+/// See [`unresolved_heads`].
+fn heads(current: &EncryptedItem, history: &[EncryptedItem]) -> Vec<Hlc> {
+    let versions: BTreeMap<Hlc, &EncryptedItem> = history
+        .iter()
+        .chain([current])
+        .map(|version| (version.hlc, version))
+        .collect();
+
+    let mut seen = with_ancestors(&versions, current.hlc);
+    let mut heads = BTreeSet::new();
+    // Newest first, so that without forged links a head comes before its ancestors.
+    for &hlc in versions.keys().rev() {
+        if seen.contains(&hlc) {
+            continue;
+        }
+        let line = with_ancestors(&versions, hlc);
+        // Only links to a newer version get here with a head already in `line`.
+        heads.retain(|head| !line.contains(head));
+        heads.insert(hlc);
+        seen.extend(line);
+    }
+    heads.into_iter().collect()
+}
+
+/// `from` and every version that can be reached from it through `prev_hlc` and
+/// `merged`, among `versions`.
+///
+/// Every version is expanded at most once, so this ends whatever the links say.
+fn with_ancestors(versions: &BTreeMap<Hlc, &EncryptedItem>, from: Hlc) -> BTreeSet<Hlc> {
+    let mut reached = BTreeSet::new();
+    let mut pending = vec![from];
+    while let Some(hlc) = pending.pop() {
+        let Some(version) = versions.get(&hlc) else {
+            continue;
+        };
+        if reached.insert(hlc) {
+            pending.extend(version.prev_hlc);
+            pending.extend_from_slice(&version.merged);
+        }
+    }
+    reached
 }
 
 /// Total order between two versions that share an `hlc`: the bytes of their

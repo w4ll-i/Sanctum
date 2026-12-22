@@ -256,7 +256,19 @@ fn generate() -> Generated {
         counter: 0,
         device: device().public().id(),
     };
-    let encrypted_item = encrypt_item(account.account_key(), &item, hlc, None).unwrap();
+    // A full lineage, so that the whole AAD is covered on both targets.
+    let earlier = |ms| Hlc {
+        wall_ms: hlc.wall_ms - ms,
+        ..hlc
+    };
+    let encrypted_item = encrypt_item(
+        account.account_key(),
+        &item,
+        hlc,
+        Some(earlier(1)),
+        &[earlier(3), earlier(2)],
+    )
+    .unwrap();
 
     Generated {
         kem: KemVector {

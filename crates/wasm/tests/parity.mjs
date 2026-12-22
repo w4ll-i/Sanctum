@@ -118,6 +118,16 @@ assert.deepEqual(
   plain(native.item),
 );
 assert.deepEqual(JSON.parse(opened.bundle()), plain(native.bundle));
+// Its lineage is authenticated.
+assert.equal(native.encrypted_item.merged.length, 2);
+for (const lineage of [
+  { merged: [] },
+  { merged: plain(native.encrypted_item.merged).slice(1) },
+  { prev_hlc: null },
+]) {
+  const altered = JSON.stringify({ ...plain(native.encrypted_item), ...lineage });
+  throwsCode(() => opened.decryptItem(altered), "Decrypt");
+}
 opened.free();
 
 // --- public API -------------------------------------------------------------
@@ -134,7 +144,34 @@ assert.equal(JSON.parse(encrypted).prev_hlc, null);
 assert.equal(JSON.parse(vault.encryptItem(JSON.stringify(native.item), hlc, null)).prev_hlc, null);
 const second = vault.encryptItem(JSON.stringify(native.item), later, hlc);
 assert.deepEqual(JSON.parse(second).prev_hlc, JSON.parse(hlc));
+assert.deepEqual(JSON.parse(second).merged, []);
 assert.deepEqual(JSON.parse(vault.decryptItem(second)), plain(native.item));
+
+// Resolving a conflict: `mergedJson` is optional, and checked by the core.
+const at = (ms) => ({ wall_ms: 1_700_000_000_000 + ms, counter: 0, device: "A".repeat(22) });
+const itemJson = JSON.stringify(native.item);
+const resolve = (merged) => vault.encryptItem(itemJson, JSON.stringify(at(30)), JSON.stringify(at(25)), merged);
+const resolving = resolve(JSON.stringify([at(1), at(2)]));
+assert.deepEqual(JSON.parse(resolving).merged, [at(1), at(2)]);
+assert.deepEqual(JSON.parse(vault.decryptItem(resolving)), plain(native.item));
+for (const none of [undefined, null, "[]"]) {
+  assert.deepEqual(JSON.parse(resolve(none)).merged, []);
+}
+// The longest list the core accepts fits, even with the largest timestamps.
+const widest = Array.from({ length: 20 }, (_, n) =>
+  `{"wall_ms":18446744073709551614,"counter":${4294967200 + n},"device":"${"A".repeat(22)}"}`,
+);
+const last = `{"wall_ms":18446744073709551615,"counter":0,"device":"${"A".repeat(22)}"}`;
+vault.decryptItem(vault.encryptItem(itemJson, last, null, `[${widest}]`));
+for (const invalid of [
+  [at(2), at(1)],
+  [at(1), at(1)],
+  [at(25)],
+  [at(30)],
+  Array.from({ length: 21 }, (_, n) => at(n)),
+]) {
+  throwsCode(() => resolve(JSON.stringify(invalid)), "Malformed");
+}
 
 const again = Vault.unlock(password, bundle);
 assert.deepEqual(JSON.parse(again.decryptItem(encrypted)), plain(native.item));
@@ -176,6 +213,9 @@ for (const bad of [
     () => sanctum.generatePassphrase(bad),
   ]) {
     throwsCode(call, "Malformed", marker);
+  }
+  if (bad !== null && bad !== "[]") {
+    throwsCode(() => vault.encryptItem(itemJson, hlc, null, bad), "Malformed", marker);
   }
   if (bad !== null) {
     throwsCode(() => vault.encryptItem(JSON.stringify(native.item), hlc, bad), "Malformed", marker);

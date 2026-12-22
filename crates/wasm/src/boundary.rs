@@ -145,10 +145,29 @@ pub(crate) fn parse_json<T: DeserializeOwned>(
     max: usize,
     what: &str,
 ) -> Result<T, JsValue> {
-    let json = text(value, max, what)?;
     // serde would also read a struct from an array.
-    if !json.trim_start().starts_with('{') {
-        return Err(malformed(&format!("{what} must be a JSON object")));
+    parse(value, max, what, '{', "object")
+}
+
+/// Parses a JSON array of at most `max` bytes.
+pub(crate) fn parse_json_array<T: DeserializeOwned>(
+    value: &JsString,
+    max: usize,
+    what: &str,
+) -> Result<Vec<T>, JsValue> {
+    parse(value, max, what, '[', "array")
+}
+
+fn parse<T: DeserializeOwned>(
+    value: &JsString,
+    max: usize,
+    what: &str,
+    opening: char,
+    shape: &str,
+) -> Result<T, JsValue> {
+    let json = text(value, max, what)?;
+    if !json.trim_start().starts_with(opening) {
+        return Err(malformed(&format!("{what} must be a JSON {shape}")));
     }
     // Position and category only: serde_json's own message can quote the input.
     serde_json::from_str(&json).map_err(|e| {

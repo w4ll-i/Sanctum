@@ -203,10 +203,11 @@ signature group).
 | `sanctum/v2/account` | password wrap of the account key | `label \|\| account_id` |
 | `sanctum/v2/account-recovery` | recovery wrap of the account key | `label \|\| account_id` |
 | `sanctum/v2/itemkey` | wrapped item key | `label \|\| item_id` (34 bytes) |
-| `sanctum/v2/item` | item blob and tombstone | `label \|\| item_id \|\| hlc (28) \|\| prev \|\| deleted` |
+| `sanctum/v2/item` | item blob and tombstone | `label \|\| item_id \|\| hlc (28) \|\| prev \|\| merged \|\| deleted` |
 
-`prev` is `0x00`, or `0x01 || prev_hlc (28)`. `deleted` is `0x00` or `0x01`.
-The total is 61 or 89 bytes. The Welcome of a pairing uses the 32-byte
+`prev` is `0x00`, or `0x01 || prev_hlc (28)`. `merged` is a count byte (0 to 20)
+followed by that many 28-byte `hlc`s. `deleted` is `0x00` or `0x01`. The total
+is 62 bytes, or 90 with a previous version, plus 28 per merged entry. The Welcome of a pairing uses the 32-byte
 transcript as its `aad`, with no label.
 
 An `hlc` in binary is `wall_ms` (u64 big-endian) `|| counter` (u32 big-endian)
@@ -224,11 +225,10 @@ An `hlc` in binary is `wall_ms` (u64 big-endian) `|| counter` (u32 big-endian)
 
 In `JSON([...])`, `list_id` is base64url text.
 
-No test pins the string `sanctum/v2/recovery` to a known value; the recovery
-tests exercise it only through round trips. The other rows are pinned by the
-tests below and by those in the sections that follow.
+The rows are pinned by the tests below and by those in the sections that follow.
 
-Tests: `tests/identity.rs::public_keys_follow_the_documented_derivation`,
+Tests: `src/account.rs::recovery_wrap_key_known_answer`,
+`tests/identity.rs::public_keys_follow_the_documented_derivation`,
 `tests/identity.rs::id_and_fingerprint_come_from_the_canonical_encoding`,
 `tests/identity.rs::kem_combiner_matches_the_documented_construction`,
 `tests/vault.rs::envelope_follows_the_documented_aad_layout`,
@@ -279,17 +279,26 @@ Each encryption of an item draws a fresh item key:
 
 ```text
 wrapped_item_key = seal(account_key, item_key, aad = "sanctum/v2/itemkey" || id)
-blob             = seal(item_key, JSON(item), aad = "sanctum/v2/item" || id || hlc || prev || deleted)
+blob             = seal(item_key, JSON(item), aad = "sanctum/v2/item" || id || hlc || prev || merged || deleted)
 ```
 
-The stored record is `{id, hlc, prev_hlc, deleted, wrapped_item_key, blob}`.
-The bindings mean that a blob or key cannot be moved to another item, an old
-version cannot be relabelled with a new timestamp, the lineage (`prev_hlc`)
+The stored record is
+`{id, hlc, prev_hlc, merged, deleted, wrapped_item_key, blob}`. The bindings
+mean that a blob or key cannot be moved to another item, an old version cannot
+be relabelled with a new timestamp, the lineage (`prev_hlc` and `merged`)
 cannot be rewritten, and the `deleted` flag cannot be flipped. The item's own
 `id` inside the plaintext must match the envelope.
 
 The records are authenticated with the account key, **not signed by a
 device**. Anyone who holds the account key can write any item or deletion.
+
+**Lineage.** `prev_hlc` is the version this one was made from. `merged` lists the
+other versions it knowingly resolves (see
+[Merge](#merge-conflicts-and-clock-skew)); it is empty for an ordinary edit. It
+must be strictly ascending, hold at most 20 entries, and each entry must be
+older than the version itself and differ from `prev_hlc`. Any other list is
+`Malformed`, when writing and when reading. The field is always present in JSON.
+No such check exists for `prev_hlc`.
 
 **Tombstones.** A deletion is a record with `deleted = true`, an empty
 `wrapped_item_key`, and a blob that seals an empty plaintext under
@@ -302,20 +311,26 @@ the whole item instead.
 
 **Rotation.** `reencrypt_item` writes a *new version* under the new account
 key: new item key, new blob, a newer `hlc`, `prev_hlc` set to the old one.
-Tombstones are replaced the same way. Old item keys are not carried over. It
-clears the item's conflict flag, so conflicts should be resolved first. Stored
-history versions are not rewritten, and rotating is the caller's loop over the
+Tombstones are replaced the same way. Old item keys are not carried over. The
+new version has an empty `merged` list, so a pending conflict stays visible
+wherever the losing version is stored. A device that had not received that
+version cannot get it afterwards: it is sealed under the old key and no longer
+verifies. Synchronize and resolve conflicts before rotating. Stored history versions are not rewritten, and rotating is the caller's loop over the
 items: the core has no "rotate the whole vault" function.
 
 Tests: `tests/vault.rs::blob_swapped_between_items_fails`,
 `tests/vault.rs::blob_replayed_with_new_hlc_fails`,
 `tests/vault.rs::tampered_prev_hlc_fails_decrypt`,
+`tests/vault.rs::tampered_merged_fails_decrypt`,
+`tests/vault.rs::an_invalid_merged_list_is_malformed`,
+`tests/vault.rs::merged_is_always_written_and_required_in_json`,
 `tests/vault.rs::flipped_deleted_flag_fails`,
 `tests/vault.rs::envelope_id_must_match_inner_item_id`,
 `tests/vault.rs::every_encryption_uses_a_fresh_item_key_and_nonce`,
 `tests/vault.rs::genuine_tombstone_cannot_be_moved_or_replayed`,
 `tests/vault.rs::reencrypt_must_produce_a_newer_version`,
 `tests/vault.rs::reencrypting_a_forged_tombstone_fails`,
+`tests/merge.rs::rotation_keeps_a_pending_conflict_visible`,
 `tests/vault.rs::unknown_item_fields_are_refused`.
 
 ## Merge, conflicts and clock skew
@@ -328,8 +343,8 @@ seen, not on their order.
   counter, then device id.
 - The 20 versions before it are kept as history. Older ones are dropped.
 - A deletion is a version like any other. A later edit brings the item back.
-- `conflict` is set when the current version's `prev_hlc` is not the newest
-  history entry. It clears by itself if the missing version arrives.
+- `conflict` is set when some version of the history cannot be reached from the
+  current one by following `prev_hlc` and `merged` through the stored versions.
 - Two different records with one `hlc` should not occur. If they do, the one
   with the greater JSON serialization wins on every device.
 
@@ -342,10 +357,30 @@ received timestamp more than one day (86,400,000 ms) ahead of local time. Such
 a record is still merged and reported in `MergeReport::skewed`. `edit_hlc`
 stamps an edit above the version it replaces, even a skewed one.
 
-**Limits of conflict detection.** Only the newest history entry is compared.
-If one device made two edits in a row while another made one older concurrent
-edit, the flag can stay clear. The older edit is still in the history, until 20
-newer versions push it out. No test covers this case.
+**Conflicts.** The flag means that the author of the current version never saw
+one of the versions in the history, however many edits came after it.
+
+- **Resolving.** An ordinary edit does not clear the flag. Resolving means writing
+  a version (or a deletion) with `prev_hlc` set to the current version and
+  `merged` set to `unresolved_heads`: the last edit of each unseen line. The
+  application has to show those versions to the user first.
+- **Gaps.** A link to a version that is not stored leads nowhere. A missing
+  version therefore reads as a conflict until it arrives. This errs on the side
+  of telling the user, and it means that the sync layer has to send the versions
+  a device missed, not only the current one. After an account-key rotation the
+  missing versions no longer verify, so such a flag stays until it is resolved
+  or the versions behind the gap leave the history.
+- **The 20-version cap.** Dropping old versions never creates a conflict, because
+  every version is newer than those it follows: whatever links the current
+  version to a kept one is kept too. `edit_hlc` guarantees that order, even over
+  a skewed version. The core does not refuse a `prev_hlc` that is not older; a
+  version stamped without `edit_hlc` could break the rule and raise a false
+  conflict.
+- **What is still missed.** Once 20 newer versions have pushed an unseen edit out
+  of the history, it is gone and the flag no longer reports it.
+
+On the unverified relay path links can be forged, even into cycles. The search
+still ends, and only the relay's own flag is affected.
 
 Authentication does not prove freshness. A relay can replay an old genuine
 record; it goes to the history of a device that already has newer ones, but a
@@ -353,6 +388,15 @@ device that has none takes it as current.
 
 Tests: `tests/merge.rs::merge_converges_in_any_order`,
 `tests/merge.rs::concurrent_edits_keep_both_and_flag_conflict`,
+`tests/merge.rs::an_edit_outrun_by_two_sequential_edits_is_a_conflict`,
+`tests/merge.rs::an_ordinary_edit_does_not_clear_a_conflict`,
+`tests/merge.rs::naming_the_unresolved_heads_always_clears_the_conflict`,
+`tests/merge.rs::unresolved_heads_match_their_definition`,
+`tests/merge.rs::forged_cycles_terminate_and_can_be_resolved`,
+`tests/merge.rs::dropping_old_versions_never_creates_a_conflict`,
+`tests/merge.rs::edits_over_a_skewed_version_overflow_the_history_without_a_conflict`,
+`tests/merge.rs::a_version_older_than_the_one_it_follows_breaks_the_cap_guarantee`,
+`tests/merge.rs::an_unseen_edit_pushed_out_of_the_history_is_no_longer_reported`,
 `tests/merge.rs::late_arrival_of_the_missing_version_clears_the_conflict`,
 `tests/merge.rs::history_cap_is_twenty`,
 `tests/merge.rs::same_hlc_different_content_converges`,
@@ -419,10 +463,17 @@ byte size of an operation or of a batch: the sync layer has to.
 must then call `rotate_root` with the old and new roots, on one device. The
 core does not do this for you.
 
-**What revocation does not do.** The core does not check item records against
-the device list. A revoked device keeps its copy of the account key and can
-still produce records that verify, if it can get them to you. After a theft:
-revoke, change the password, rotate the root, rotate the account key, and
+**What revocation does not do.** The merge does not check item records against
+the device list. A revoked device keeps its copy of the account key, so until
+that key is rotated it can still produce records that verify. Two things
+outside the merge keep its later edits out:
+
+- the account-key rotation that **must** follow every revocation: records sealed
+  under the old key are then rejected;
+- the server, which must refuse the revoked device.
+
+The core enforces neither: the application and the server have to. After a
+theft: revoke, change the password, rotate the root, rotate the account key, and
 re-encrypt the items.
 
 Tests: `tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
@@ -436,7 +487,8 @@ Tests: `tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
 `src/devices.rs::the_limits_have_their_documented_values`,
 `src/devices.rs::the_checks_run_in_order_account_list_chain_signature_format`,
 `tests/devices.rs::insertion_order_irrelevant`,
-`tests/devices.rs::changing_the_master_password_rotates_the_root`.
+`tests/devices.rs::changing_the_master_password_rotates_the_root`,
+`tests/merge.rs::a_record_sealed_under_the_old_key_is_rejected_after_rotation`.
 
 ## Pairing
 
@@ -546,6 +598,7 @@ Whoever has the code and the bundle has the account key.
 
 Tests: `src/account.rs::code_known_answers`,
 `src/account.rs::code_decoding_is_strict`,
+`src/account.rs::recovery_wrap_key_known_answer`,
 `tests/account.rs::recover_sets_new_password`,
 `tests/account.rs::recovery_wrap_is_bound_to_account_id`,
 `tests/account.rs::change_password_keeps_recovery_key_valid`,
@@ -612,7 +665,7 @@ Tests: `tests/vectors.rs::committed_vectors_are_up_to_date`.
 
 - **No independent audit.**
 - **A server sees metadata:** the number of items and their ids, blob sizes,
-  `hlc` and `prev_hlc` (wall-clock time, counter, device id), which items are
+  `hlc`, `prev_hlc` and `merged` (wall-clock time, counter, device id), which items are
   deleted, the account id, salt and KDF parameters, and whether a recovery wrap
   exists. The device list is signed, **not encrypted**: device names, device
   public keys and root public keys are readable.
@@ -638,8 +691,8 @@ Tests: `tests/vectors.rs::committed_vectors_are_up_to_date`.
   keeps the classical algorithm in place if one of them fails.
 - **The KEM combiner is custom.**
 - **Older software refuses newer items** that have fields it does not know.
-- **Conflict detection can miss a concurrent edit**, and history holds 20
-  versions.
+- **History holds 20 versions.** An unresolved concurrent edit older than that is
+  dropped, and its conflict flag with it.
 - **Password strength** is a simple heuristic, not an entropy estimate.
 
 Tests: `tests/account.rs::change_password_keeps_account_key_and_old_password_fails`,
