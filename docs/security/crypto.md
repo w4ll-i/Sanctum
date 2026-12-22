@@ -360,6 +360,9 @@ be relabelled with a new timestamp, the lineage (`prev_hlc` and `merged`)
 cannot be rewritten, and the `deleted` flag cannot be flipped. The item's own
 `id` inside the plaintext must match the envelope.
 
+A folder is an item with a name and no data of its own. `folder_id` is the only
+parent link, for folders as for every other item.
+
 The records are authenticated with the account key, **not signed by a
 device**. Anyone who holds the account key can write any item or deletion.
 
@@ -404,7 +407,8 @@ key still works.
 `Malformed`. The caller's loop has to handle errors item by item instead of
 stopping, or one such item blocks the rotation of the whole vault.
 
-Tests: `tests/vault.rs::blob_swapped_between_items_fails`,
+Tests: `tests/vault.rs::a_folder_has_one_parent_link`,
+`tests/vault.rs::blob_swapped_between_items_fails`,
 `tests/vault.rs::blob_replayed_with_new_hlc_fails`,
 `tests/vault.rs::tampered_prev_hlc_fails_decrypt`,
 `tests/vault.rs::tampered_merged_fails_decrypt`,

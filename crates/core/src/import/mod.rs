@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use uuid::Uuid;
 
-use crate::vault::{CustomField, FolderData, Item, ItemKind, PasswordHistoryEntry};
+use crate::vault::{CustomField, Item, ItemKind, PasswordHistoryEntry};
 use crate::CoreError;
 
 mod bitwarden;
@@ -256,7 +256,7 @@ impl Builder {
     }
 
     fn add_folder(&mut self, name: String, parent_id: Option<Uuid>) -> Result<Uuid, CoreError> {
-        let mut folder = NewItem::new(ItemKind::Folder(FolderData { parent_id }), name);
+        let mut folder = NewItem::new(ItemKind::Folder, name);
         folder.folder_id = parent_id;
         self.add(folder)
     }

@@ -130,7 +130,11 @@ pub enum ItemKind {
     #[serde(deserialize_with = "no_data")]
     SecureNote,
     Identity(IdentityData),
-    Folder(FolderData),
+    /// A folder. Folders are items, so they synchronize like any other item. No
+    /// data of its own: its name is [`Item::name`], and the folder it is in is
+    /// [`Item::folder_id`], the only parent link there is.
+    #[serde(deserialize_with = "no_data")]
+    Folder,
 }
 
 /// serde ignores extra fields next to the tag of a unit variant, even with
@@ -150,7 +154,7 @@ impl Zeroize for ItemKind {
             ItemKind::Passkey(data) => data.zeroize(),
             ItemKind::Card(data) => data.zeroize(),
             ItemKind::Identity(data) => data.zeroize(),
-            ItemKind::SecureNote | ItemKind::Folder(_) => {}
+            ItemKind::SecureNote | ItemKind::Folder => {}
         }
     }
 }
@@ -291,14 +295,6 @@ impl fmt::Debug for IdentityData {
             .field("address", &Redacted)
             .finish()
     }
-}
-
-/// A folder. Folders are items, so they synchronize like any other item.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct FolderData {
-    /// The enclosing folder, if nested.
-    pub parent_id: Option<Uuid>,
 }
 
 // ---------------------------------------------------------------------------

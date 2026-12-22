@@ -7,6 +7,6 @@ pub use envelope::{
     decrypt_item, encrypt_item, reencrypt_item, tombstone, verify_item, EncryptedItem,
 };
 pub use model::{
-    CardData, CustomField, FolderData, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
+    CardData, CustomField, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
     PasswordHistoryEntry, MAX_CUSTOM_ICON_BYTES,
 };

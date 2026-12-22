@@ -46,7 +46,7 @@ fn find<'a>(result: &'a ImportResult, name: &str) -> &'a Item {
     result
         .items
         .iter()
-        .find(|i| i.name == name && !matches!(i.kind, ItemKind::Folder(_)))
+        .find(|i| i.name == name && !matches!(i.kind, ItemKind::Folder))
         .unwrap_or_else(|| panic!("no item {name:?} in {:?}", result.items))
 }
 
@@ -67,11 +67,13 @@ fn folder_path(result: &ImportResult, item: &Item) -> String {
             .iter()
             .find(|i| i.id == id)
             .expect("dangling folder id");
-        let ItemKind::Folder(data) = &folder.kind else {
-            panic!("folder_id points at a non-folder");
-        };
+        assert_eq!(
+            folder.kind,
+            ItemKind::Folder,
+            "folder_id points at a non-folder"
+        );
         names.push(folder.name.clone());
-        next = data.parent_id;
+        next = folder.folder_id;
     }
     names.reverse();
     names.join("/")
@@ -304,7 +306,7 @@ fn bitwarden_folders_become_folder_items() {
     let folders: Vec<&Item> = result
         .items
         .iter()
-        .filter(|i| matches!(i.kind, ItemKind::Folder(_)))
+        .filter(|i| matches!(i.kind, ItemKind::Folder))
         .collect();
     let mut names: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
     names.sort_unstable();
@@ -313,7 +315,8 @@ fn bitwarden_folders_become_folder_items() {
 
     let work = folders.iter().find(|f| f.name == "Work").unwrap();
     let clients = folders.iter().find(|f| f.name == "Clients").unwrap();
-    assert!(matches!(&clients.kind, ItemKind::Folder(f) if f.parent_id == Some(work.id)));
+    assert_eq!(clients.folder_id, Some(work.id));
+    assert_eq!(work.folder_id, None);
     assert_eq!(find(&result, "Acme Intranet").folder_id, Some(clients.id));
     assert_eq!(find(&result, "GitHub").folder_id, None);
 }
@@ -476,7 +479,7 @@ fn keepass_nested_groups() {
     let folders: Vec<&Item> = result
         .items
         .iter()
-        .filter(|i| matches!(i.kind, ItemKind::Folder(_)))
+        .filter(|i| matches!(i.kind, ItemKind::Folder))
         .collect();
     let names: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
     // The root group is the database itself and the recycle bin is left out.
@@ -743,7 +746,7 @@ fn keepass_tags_override_url_and_group_notes_are_kept() {
     let group = result
         .items
         .iter()
-        .find(|i| matches!(i.kind, ItemKind::Folder(_)))
+        .find(|i| matches!(i.kind, ItemKind::Folder))
         .unwrap();
     assert_eq!(
         (group.name.as_str(), group.notes.as_str()),

@@ -7,7 +7,7 @@ use sanctum_core::sync::hlc::Hlc;
 use sanctum_core::sync::merge::HISTORY_CAP;
 use sanctum_core::vault::{
     decrypt_item, encrypt_item, reencrypt_item, tombstone, verify_item, CardData, CustomField,
-    EncryptedItem, FolderData, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
+    EncryptedItem, Icon, IdentityData, Item, ItemKind, LoginData, PasskeyData,
     PasswordHistoryEntry, MAX_CUSTOM_ICON_BYTES,
 };
 use sanctum_core::{CoreError, SecretKey32};
@@ -88,12 +88,7 @@ fn all_kinds() -> Vec<(&'static str, ItemKind)> {
         ("card", ItemKind::Card(card_data())),
         ("secure_note", ItemKind::SecureNote),
         ("identity", ItemKind::Identity(identity_data())),
-        (
-            "folder",
-            ItemKind::Folder(FolderData {
-                parent_id: Some(uuid(7)),
-            }),
-        ),
+        ("folder", ItemKind::Folder),
     ]
 }
 
@@ -250,9 +245,25 @@ fn roundtrip_each_kind() {
 }
 
 #[test]
+fn a_folder_has_one_parent_link() {
+    // `folder_id`, as for every item: a second link could say something else.
+    let mut folder = item_with(1, ItemKind::Folder);
+    folder.folder_id = Some(uuid(7));
+    let json = serde_json::to_value(&folder).unwrap();
+    assert_eq!(json["kind"], serde_json::json!({"type": "folder"}));
+    assert_eq!(json["folder_id"], serde_json::json!(uuid(7)));
+
+    for parent in [serde_json::Value::Null, serde_json::json!(uuid(7))] {
+        let mut old = json.clone();
+        old["kind"]["parent_id"] = parent;
+        assert!(serde_json::from_value::<Item>(old).is_err());
+    }
+}
+
+#[test]
 fn roundtrip_with_custom_icon_and_minimal_fields() {
     let key = account_key();
-    let mut item = item_with(1, ItemKind::Folder(FolderData { parent_id: None }));
+    let mut item = item_with(1, ItemKind::Folder);
     item.icon = Some(Icon::Custom {
         mime: "image/png".into(),
         data: vec![0x89, b'P', b'N', b'G', 0, 255],
@@ -1373,8 +1384,8 @@ fn unknown_item_fields_are_refused() {
     ];
     let parse = serde_json::from_value::<Item>;
     for kind in kinds {
-        // The absent optional fields (`folder_id`, `icon`, `totp`, `parent_id`)
-        // are still accepted, and what is written is read back.
+        // The absent optional fields (`folder_id`, `icon`, `totp`) are
+        // still accepted, and what is written is read back.
         let item = parse(base(kind.clone())).expect("older data without optional fields");
         let written = serde_json::to_value(&item).unwrap();
         assert!(parse(written).unwrap() == item);
