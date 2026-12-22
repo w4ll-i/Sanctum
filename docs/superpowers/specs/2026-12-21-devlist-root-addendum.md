@@ -107,3 +107,13 @@ pub struct SignedDeviceOp { pub account_id: Uuid, pub op: DeviceOp, pub hlc: Hlc
    - The 1024 revoked ids accumulate over the list's lifetime. Past that, the user starts a new genesis.
    - Replay costs O(n·k) in the worst case, where k is the number of rotations.
    - Use neutral wording ("the attacker", "they").
+6. **The joiner checks the current root, and that root vouches for the pin.**
+   - **The earlier rule was wrong.** In pairing, `on_welcome` required `devlist_root(password, bundle).public() == pinned_root`. The pinned root is the *initial* root of the list, and it never changes, while the root that the password derives changes with every password change. After one `change_password` and `rotate_root`, the two differ for good, so no device could be paired any more.
+   - **Comparing with `list.current_root()` alone is not a fix.** The account key and the bundle are on every trusted device, and the user's root public key is in the list. A stolen device that is still trusted could pin a root M of its own, sign `RotateRoot(M → the user's root)` with an extra device in `members`, and send that list. Its current root is the user's, so the joiner would accept it, extra device included.
+   - **Rule.** The inviter's `confirm` holds the root, because the user has just typed the password. It signs `b"sanctum/v2/pair/root" || transcript || list_id || fingerprint(pinned_root)` with it, and the signature travels in the Welcome as `root_sig`. The joiner:
+     1. rebuilds the list and requires that it authorizes the inviter, and the joiner with the very keys it sent;
+     2. derives the root from the password and requires `list.current_root()` to be that root;
+     3. verifies `root_sig` under that root, for its own transcript and the `list_id` and pin it received.
+
+     Any failure is `PairingMismatch`, and nothing is accepted before all of them pass.
+   - The transcript makes the signature good for one pairing: one that a stolen device saw as an earlier inviter does not verify in another session.

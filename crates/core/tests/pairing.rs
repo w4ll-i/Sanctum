@@ -4,9 +4,12 @@ use std::sync::OnceLock;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use proptest::prelude::*;
-use sanctum_core::account::{create_account, devlist_root, AccountBundle, UnlockedAccount};
+use sanctum_core::account::{
+    change_password, change_password_and_rotate_key, create_account, devlist_root,
+    rotate_account_key, AccountBundle, UnlockedAccount,
+};
 use sanctum_core::aead::seal;
-use sanctum_core::devices::{DeviceList, DeviceOp, SignedDeviceOp, MAX_NAME_CHARS};
+use sanctum_core::devices::{sign_op, DeviceList, DeviceOp, SignedDeviceOp, MAX_NAME_CHARS};
 use sanctum_core::identity::{
     hybrid_encapsulate, DeviceIdentity, DevicePublic, HybridCiphertext, HybridSignature,
 };
@@ -180,6 +183,18 @@ fn ref_challenge_message(transcript: &[u8; 32], ct: &HybridCiphertext) -> Vec<u8
     message
 }
 
+/// What the root signs for the joiner: `"sanctum/v2/pair/root" || transcript || list_id ||
+/// fingerprint(pinned_root)`.
+fn ref_root_message(transcript: &[u8; 32], list_id: &[u8], pinned: &DevicePublic) -> Vec<u8> {
+    [
+        b"sanctum/v2/pair/root".as_slice(),
+        transcript,
+        list_id,
+        &pinned.fingerprint(),
+    ]
+    .concat()
+}
+
 /// The first four bytes of `HKDF(k, "sanctum/v2/pair/sas")`, big-endian, mod 10^6, six digits.
 fn ref_sas(k: &SecretKey32) -> String {
     let digest = hkdf32(k.expose(), b"sanctum/v2/pair/sas");
@@ -223,14 +238,32 @@ fn reference_challenge(
 }
 
 impl Reference {
-    fn welcome(&self, plaintext: &serde_json::Value) -> Welcome {
+    /// Signs what `plaintext` says about the list with `root`, as the inviter's `confirm` does,
+    /// and seals it all.
+    fn welcome(&self, root: &DeviceIdentity, plaintext: &serde_json::Value) -> Welcome {
+        let list_id = URL_SAFE_NO_PAD
+            .decode(plaintext["list_id"].as_str().unwrap())
+            .unwrap();
+        let pinned = serde_json::from_value(plaintext["pinned_root"].clone()).unwrap();
+        let sig = root.sign(&ref_root_message(&self.transcript, &list_id, &pinned));
+        self.welcome_with(&sig, plaintext)
+    }
+
+    /// Seals `plaintext` with `sig` as the root's signature.
+    fn welcome_with(&self, sig: &HybridSignature, plaintext: &serde_json::Value) -> Welcome {
+        let mut plaintext = plaintext.clone();
+        plaintext["root_sig"] = serde_json::to_value(sig).unwrap();
+        self.seal(&plaintext)
+    }
+
+    fn seal(&self, plaintext: &serde_json::Value) -> Welcome {
         Welcome {
             sealed: seal(&self.welcome_key, &json(plaintext), &self.transcript),
         }
     }
 }
 
-/// The documented content of a Welcome.
+/// The documented content of a Welcome, without `root_sig`.
 fn welcome_json(
     bundle: &AccountBundle,
     account_key: &SecretKey32,
@@ -290,15 +323,15 @@ fn full_pairing_happy_path() {
     assert_eq!(joined.account_key, *w.acc.account_key());
     assert_eq!(joined.bundle, w.bundle);
     assert_eq!(joined.list_id, w.devices.list_id());
-    assert_eq!(&joined.devlist_root, w.devices.pinned_root());
-    assert_eq!(joined.devlist_root, w.root.public());
+    assert_eq!(&joined.pinned_root, w.devices.pinned_root());
+    assert_eq!(joined.pinned_root, w.root.public());
     assert_eq!(joined.device_ops.as_slice(), w.devices.ops());
 
     // The joiner rebuilds the list from what it was given, and is in it.
     let rebuilt = DeviceList::from_ops(
         joined.bundle.account_id,
         joined.list_id,
-        joined.devlist_root.clone(),
+        joined.pinned_root.clone(),
         joined.device_ops.clone(),
     );
     assert!(rebuilt.is_authorized(&joiner.public().id()));
@@ -1142,7 +1175,7 @@ fn a_welcome_in_the_documented_format_is_accepted() {
         &w.root.public(),
         &ops,
     );
-    let joined = finish(waiting, &reference.welcome(&plaintext)).unwrap();
+    let joined = finish(waiting, &reference.welcome(&w.root, &plaintext)).unwrap();
     assert_eq!(joined.account_key, *w.acc.account_key());
     assert_eq!(joined.device_ops, ops);
     assert_eq!(joined.list_id, w.devices.list_id());
@@ -1177,7 +1210,7 @@ fn a_welcome_for_another_account_is_a_mismatch() {
         &ops,
     );
     assert_eq!(
-        err_of(finish(waiting, &reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&w.root, &plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1201,7 +1234,7 @@ fn a_welcome_for_a_consistent_other_account_is_a_mismatch() {
     );
     let (reference, waiting) = reference_session(&w, &joiner);
     assert_eq!(
-        err_of(finish(waiting, &reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&w.root, &plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1222,7 +1255,7 @@ fn a_welcome_whose_list_does_not_authorize_the_joiner_is_a_mismatch() {
         &without,
     );
     assert_eq!(
-        err_of(finish(waiting, &reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&w.root, &plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1243,7 +1276,7 @@ fn a_welcome_for_another_list_or_root_is_a_mismatch() {
         &ops,
     );
     assert_eq!(
-        err_of(finish(waiting, &reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&w.root, &plaintext))),
         CoreError::PairingMismatch
     );
 
@@ -1257,7 +1290,7 @@ fn a_welcome_for_another_list_or_root_is_a_mismatch() {
         &ops,
     );
     assert_eq!(
-        err_of(finish(waiting, &reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&w.root, &plaintext))),
         CoreError::PairingMismatch
     );
 }
@@ -1295,7 +1328,7 @@ fn a_welcome_that_is_not_sealed_for_this_session_is_rejected() {
 
     // Altered after sealing.
     let (reference, waiting) = reference_session(&w, &joiner);
-    let mut welcome = reference.welcome(&plaintext);
+    let mut welcome = reference.welcome(&w.root, &plaintext);
     let middle = welcome.sealed.len() / 2;
     welcome.sealed[middle] ^= 1;
     assert_eq!(err_of(finish(waiting, &welcome)), CoreError::Decrypt);
@@ -1326,7 +1359,7 @@ fn an_authenticated_welcome_with_the_wrong_content_is_malformed() {
         let (reference, waiting) = reference_session(&w, &joiner);
         assert!(
             matches!(
-                err_of(finish(waiting, &reference.welcome(&content))),
+                err_of(finish(waiting, &reference.seal(&content))),
                 CoreError::Malformed(_)
             ),
             "{content}"
@@ -1345,7 +1378,7 @@ fn an_authenticated_welcome_with_the_wrong_content_is_malformed() {
     plaintext["account_key"] = URL_SAFE_NO_PAD.encode([1u8; 31]).into();
     let (reference, waiting) = reference_session(&w, &joiner);
     assert!(matches!(
-        err_of(finish(waiting, &reference.welcome(&plaintext))),
+        err_of(finish(waiting, &reference.welcome(&w.root, &plaintext))),
         CoreError::Malformed(_)
     ));
 }
@@ -1367,7 +1400,7 @@ fn welcome_of(
 ) -> (Welcome, JoinerAwaitingConfirm) {
     let (reference, waiting) = reference_session(w, joiner);
     let plaintext = welcome_json(bundle, key, list_id, root, ops);
-    (reference.welcome(&plaintext), waiting)
+    (reference.welcome(&w.root, &plaintext), waiting)
 }
 
 #[test]
@@ -1589,6 +1622,304 @@ fn a_welcome_whose_list_does_not_authorize_the_inviter_is_a_mismatch() {
         list.list_id(),
         &w.root.public(),
         list.ops(),
+    );
+    assert_eq!(
+        err_of(finish(waiting, &welcome)),
+        CoreError::PairingMismatch
+    );
+}
+
+// ---------------------------------------------------------------------------
+// After the root or the account key has changed
+// ---------------------------------------------------------------------------
+
+/// The master password and the account key of `w` as they change over its life, with the root
+/// rotated each time the password does.
+impl World {
+    fn follow(&mut self, new_password: &str, old_root: DeviceIdentity) {
+        self.root = devlist_root(new_password, &self.bundle).unwrap();
+        self.devices
+            .rotate_root(&old_root, &self.root, self.clock.tick(NOW))
+            .unwrap();
+    }
+
+    fn change_password(&mut self, old: &str, new: &str) {
+        let old_root = devlist_root(old, &self.bundle).unwrap();
+        (self.bundle, self.acc) =
+            change_password(&self.acc, &self.bundle, new, KdfParams::MIN).unwrap();
+        self.follow(new, old_root);
+    }
+
+    fn rotate_key(&mut self, password: &str) {
+        (self.bundle, self.acc, _) = rotate_account_key(&self.acc, &self.bundle, password).unwrap();
+    }
+
+    fn change_both(&mut self, old: &str, new: &str) {
+        let old_root = devlist_root(old, &self.bundle).unwrap();
+        (self.bundle, self.acc, _) =
+            change_password_and_rotate_key(&self.acc, &self.bundle, old, new, KdfParams::MIN)
+                .unwrap();
+        self.follow(new, old_root);
+    }
+}
+
+/// Pairs a new device, whose user types `password`, and checks what it gets.
+fn pairs(w: &mut World, byte: u8, password: &str) {
+    let joiner = seeded(byte);
+    let h = handshake(w, &joiner, "phone");
+    let welcome = confirm(w, h.inviter_wait, NOW + 10_000).unwrap();
+    let joined = h
+        .joiner_wait
+        .confirm_sas()
+        .on_welcome(&wire(&welcome), password, WELCOME_AT)
+        .unwrap();
+    assert_eq!(joined.account_key, *w.acc.account_key());
+    assert_eq!(&joined.pinned_root, w.devices.pinned_root());
+    let list = DeviceList::from_ops(
+        joined.bundle.account_id,
+        joined.list_id,
+        joined.pinned_root,
+        joined.device_ops,
+    );
+    assert_eq!(list.current_root(), Some(&w.root.public()));
+    assert_eq!(list.active(), w.devices.active());
+    assert!(list.is_authorized(&joiner.public().id()));
+}
+
+#[test]
+fn pairing_works_after_password_changes() {
+    let mut w = world();
+    let first_root = w.root.public();
+    w.change_password(PASSWORD, "two");
+    pairs(&mut w, 0x22, "two");
+    w.change_password("two", "three");
+    pairs(&mut w, 0x23, "three");
+    // The list still starts from the first root, which the password no longer derives.
+    assert_eq!(w.devices.pinned_root(), &first_root);
+    assert_ne!(w.root.public(), first_root);
+    assert_eq!(w.devices.active().len(), 3);
+}
+
+#[test]
+fn pairing_works_after_an_account_key_rotation() {
+    let mut w = world();
+    w.rotate_key(PASSWORD);
+    pairs(&mut w, 0x22, PASSWORD);
+}
+
+#[test]
+fn pairing_works_after_password_and_key_changes_together() {
+    let mut w = world();
+    w.rotate_key(PASSWORD);
+    w.change_password(PASSWORD, "two");
+    pairs(&mut w, 0x22, "two");
+    w.change_both("two", "three");
+    pairs(&mut w, 0x23, "three");
+    w.rotate_key("three");
+    pairs(&mut w, 0x24, "three");
+}
+
+#[test]
+fn a_password_change_without_a_root_rotation_does_not_pair() {
+    // The list's current root is then not the one the password derives.
+    let mut w = world();
+    (w.bundle, w.acc) = change_password(&w.acc, &w.bundle, "two", KdfParams::MIN).unwrap();
+    let h = handshake(&w, &seeded(0x22), "phone");
+    let welcome = confirm(&mut w, h.inviter_wait, NOW + 10_000).unwrap();
+    assert_eq!(
+        err_of(
+            h.joiner_wait
+                .confirm_sas()
+                .on_welcome(&welcome, "two", WELCOME_AT)
+        ),
+        CoreError::PairingMismatch
+    );
+}
+
+#[test]
+fn confirm_refuses_an_account_that_is_out_of_date() {
+    // Another device rotated the account key: `acc` holds the old one.
+    let mut w = world();
+    let (rotated, _, _) = rotate_account_key(&w.acc, &w.bundle, PASSWORD).unwrap();
+    w.bundle = rotated;
+    let h = handshake(&w, &seeded(0x22), "phone");
+    let before = w.devices.ops().to_vec();
+    assert!(matches!(
+        err_of(confirm(&mut w, h.inviter_wait, NOW + 10_000)),
+        CoreError::Malformed(_)
+    ));
+    assert_eq!(w.devices.ops(), before.as_slice());
+}
+
+// ---------------------------------------------------------------------------
+// The root's signature in the Welcome
+// ---------------------------------------------------------------------------
+
+/// What a stolen device that is still trusted can send: it has the account key and the bundle,
+/// not the password. Its list starts from a root M of its own, which "hands over" to the user's
+/// public root, with a device of the thief among the members.
+fn forged_pin(w: &World, joiner: &DevicePublic) -> (DeviceIdentity, serde_json::Value) {
+    let (own_root, extra) = (seeded(0x77), seeded(0x78));
+    let list_id = [7; 16];
+    let handover = sign_op(
+        &own_root,
+        w.bundle.account_id,
+        list_id,
+        DeviceOp::RotateRoot {
+            new_root: w.root.public(),
+            members: vec![
+                (w.inviter.public(), "laptop".into()),
+                (joiner.clone(), "phone".into()),
+                (extra.public(), "extra".into()),
+            ],
+            revoked: vec![],
+        },
+        w.clock.last(),
+    );
+    // The list is valid, its current root is the user's, and the extra device is in it.
+    let list = DeviceList::from_ops(
+        w.bundle.account_id,
+        list_id,
+        own_root.public(),
+        vec![handover.clone()],
+    );
+    assert_eq!(list.current_root(), Some(&w.root.public()));
+    assert!(list.is_authorized(&extra.public().id()));
+    let content = welcome_json(
+        &w.bundle,
+        w.acc.account_key(),
+        list_id,
+        &own_root.public(),
+        &[handover],
+    );
+    (own_root, content)
+}
+
+#[test]
+fn a_forged_pin_that_hands_over_to_the_users_root_is_rejected() {
+    let w = world();
+    let joiner = seeded(0x22);
+    let (own_root, content) = forged_pin(&w, &joiner.public());
+
+    // Signed by whatever the thief has.
+    for signer in [&own_root, &w.inviter] {
+        let (reference, waiting) = reference_session(&w, &joiner);
+        assert_eq!(
+            err_of(finish(waiting, &reference.welcome(signer, &content))),
+            CoreError::PairingMismatch
+        );
+    }
+    // Not signed at all.
+    let (reference, waiting) = reference_session(&w, &joiner);
+    assert!(matches!(
+        err_of(finish(waiting, &reference.seal(&content))),
+        CoreError::Malformed(_)
+    ));
+    // Only the user's root makes it pass: nothing but the signature stopped it above.
+    let (reference, waiting) = reference_session(&w, &joiner);
+    assert!(finish(waiting, &reference.welcome(&w.root, &content)).is_ok());
+}
+
+#[test]
+fn a_root_signature_from_another_pairing_does_not_verify() {
+    // The thief's device was the inviter of an honest pairing, so it has seen a genuine signature
+    // of the user's root, for the same list, pin and even the same joiner.
+    let mut w = world();
+    let joiner = seeded(0x22);
+    let ops = ops_authorizing(&mut w, &joiner.public());
+    let content = welcome_json(
+        &w.bundle,
+        w.acc.account_key(),
+        w.devices.list_id(),
+        w.devices.pinned_root(),
+        &ops,
+    );
+    let sign_for = |reference: &Reference| {
+        w.root.sign(&ref_root_message(
+            &reference.transcript,
+            &w.devices.list_id(),
+            w.devices.pinned_root(),
+        ))
+    };
+    let (first, first_waiting) = reference_session(&w, &joiner);
+    let replayed = sign_for(&first);
+    assert!(finish(first_waiting, &first.welcome_with(&replayed, &content)).is_ok());
+
+    let (second, waiting) = reference_session(&w, &joiner);
+    assert_ne!(first.transcript, second.transcript);
+    assert_eq!(
+        err_of(finish(waiting, &second.welcome_with(&replayed, &content))),
+        CoreError::PairingMismatch
+    );
+}
+
+/// The message that is signed for a session, from its transcript.
+type MessageFor<'a> = &'a dyn Fn(&[u8; 32]) -> Vec<u8>;
+
+#[test]
+fn the_root_signature_covers_the_transcript_the_list_and_the_pin() {
+    let mut w = world();
+    let joiner = seeded(0x22);
+    let ops = ops_authorizing(&mut w, &joiner.public());
+    let (list_id, pinned) = (w.devices.list_id(), w.devices.pinned_root().clone());
+    let content = welcome_json(&w.bundle, w.acc.account_key(), list_id, &pinned, &ops);
+    let try_with = |message: MessageFor| {
+        let (reference, waiting) = reference_session(&w, &joiner);
+        let sig = w.root.sign(&message(&reference.transcript));
+        finish(waiting, &reference.welcome_with(&sig, &content)).map(|_| ())
+    };
+
+    assert_eq!(
+        try_with(&|transcript| ref_root_message(transcript, &list_id, &pinned)),
+        Ok(())
+    );
+    let mut other_list = list_id;
+    other_list[0] ^= 1;
+    let other_pin = seeded(0x77).public();
+    let altered: [(&str, MessageFor); 5] = [
+        ("transcript", &|transcript| {
+            let mut other = *transcript;
+            other[31] ^= 1;
+            ref_root_message(&other, &list_id, &pinned)
+        }),
+        ("list id", &|transcript| {
+            ref_root_message(transcript, &other_list, &pinned)
+        }),
+        ("pin", &|transcript| {
+            ref_root_message(transcript, &list_id, &other_pin)
+        }),
+        ("label", &|transcript| {
+            let mut message = ref_root_message(transcript, &list_id, &pinned);
+            message[0] ^= 1;
+            message
+        }),
+        ("no label", &|transcript| {
+            ref_root_message(transcript, &list_id, &pinned)[20..].to_vec()
+        }),
+    ];
+    for (what, message) in altered {
+        assert_eq!(try_with(message), Err(CoreError::PairingMismatch), "{what}");
+    }
+}
+
+#[test]
+fn a_joiner_revoked_in_the_list_is_a_mismatch() {
+    let mut w = world();
+    let joiner = seeded(0x22);
+    let mut ops = ops_authorizing(&mut w, &joiner.public());
+    ops.push(
+        w.devices
+            .revoke(&w.root, joiner.public().id(), w.clock.tick(NOW + 6))
+            .unwrap(),
+    );
+    let (welcome, waiting) = welcome_of(
+        &w,
+        &joiner,
+        &w.bundle,
+        w.acc.account_key(),
+        w.devices.list_id(),
+        &w.root.public(),
+        &ops,
     );
     assert_eq!(
         err_of(finish(waiting, &welcome)),

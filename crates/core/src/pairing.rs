@@ -5,7 +5,8 @@
 //! secret that nobody else can compute, a six-digit code (the **SAS**) that both
 //! screens show and the user compares, and, once the inviter's user has
 //! confirmed *and typed the master password again*, a **Welcome**: the account
-//! key, the account bundle and the signed device list, sealed for the joiner.
+//! key, the account bundle, the signed device list and a signature of the
+//! device-list root over this very session, sealed for the joiner.
 //! The joiner then asks its own user for the master password, and only accepts
 //! the Welcome if that password opens what the Welcome holds.
 //!
@@ -60,6 +61,8 @@
 //!            = decapsulate(ciphertext, context = transcript)             (joiner)
 //! signature  = inviter.sign("sanctum/v2/pair/challenge" || transcript
 //!                           || ct.x25519_eph || ct.mlkem768_ct)
+//! root_sig   = root.sign("sanctum/v2/pair/root" || transcript || list_id
+//!                        || fingerprint(pinned_root))
 //! sas        = u32 big-endian of the first 4 bytes of HKDF(k, "sanctum/v2/pair/sas"),
 //!              mod 1 000 000, as six digits with leading zeros
 //! welcome    = seal(HKDF(k, "sanctum/v2/pair/welcome"), JSON(content), aad = transcript)
@@ -96,12 +99,25 @@
 //!   types **on the new device** at this step (they have to type it there anyway,
 //!   to use the vault) and accepts the Welcome only if, with the bundle it holds,
 //!   that password unlocks the account **to the very account key it delivers**,
-//!   and derives the very device-list root it pins. A phishing offer, or an
-//!   inviter that sends a vault of its own, does not know the user's password and
-//!   cannot satisfy this ([`CoreError::WrongPassword`] or
-//!   [`CoreError::PairingMismatch`]). The bundle's KDF parameters are checked
+//!   derives the **current** root of the device list, and that root has signed
+//!   this session (next point). A phishing offer, or an inviter that sends a
+//!   vault of its own, does not know the user's password and cannot satisfy this
+//!   ([`CoreError::WrongPassword`] or [`CoreError::PairingMismatch`]). The bundle's KDF parameters are checked
 //!   against the security floor and ceiling first, so a Welcome cannot make the
 //!   joiner run a cheap derivation, or an enormous one.
+//! - **The joiner trusts the pinned root because the current root signed it.**
+//!   The list may start from an older root than the one the password derives now
+//!   (every password change rotates the root), and that older root cannot be
+//!   derived any more. Comparing the password's root with the list's *current*
+//!   root is not enough: a stolen device that is still trusted has the account
+//!   key and the bundle, and could pin a root M of its own and sign a
+//!   `RotateRoot` from M to the user's root, whose public key is no secret, with
+//!   a device of the thief in the snapshot. So the inviter's
+//!   [`confirm`](InviterAwaitingConfirm::confirm), which holds the root because
+//!   the user has just typed the password, signs the `list_id` and the
+//!   fingerprint of the pinned root together with the transcript (`root_sig`).
+//!   Without the password nobody makes that signature, and one from another
+//!   pairing is for another transcript.
 //! - **The SAS protects the inviter against somebody who holds the QR code and
 //!   races the real joiner.** The token is in the QR code, so anyone who saw it
 //!   (a camera, a shoulder) can send a join request before the real joiner does;
@@ -168,13 +184,14 @@
 //!   "account_key": base64url(32 bytes),
 //!   "list_id":     base64url(16 bytes),
 //!   "pinned_root": DevicePublic,
-//!   "device_ops":  [SignedDeviceOp, …] }
+//!   "device_ops":  [SignedDeviceOp, …],
+//!   "root_sig":    HybridSignature }
 //! ```
 //!
 //! `pinned_root` and `list_id` are what [`DeviceList::from_ops`] needs with the
 //! operations (see [`DeviceList::pinned_root`]), and they reach the joiner only
-//! here, inside the authenticated message, **and are checked against the master
-//! password** (see above): a device never takes the root of its device list from
+//! here, inside the authenticated message, **and are vouched for by the root that
+//! the master password derives** (`root_sig`, see above): a device never takes the root of its device list from
 //! the relay or from the inviter alone. The operations are the **whole** list of
 //! the inviter, **including the `Add` of the joiner**, which
 //! [`confirm`](InviterAwaitingConfirm::confirm) signs with the device-list root
@@ -184,8 +201,9 @@
 //!
 //! The joiner ([`JoinerAwaitingWelcome::on_welcome`]) rebuilds the list with
 //! [`DeviceList::from_ops`], and accepts the Welcome only if that list
-//! authorizes **its own** device id **and the inviter's**, the bundle belongs to
-//! the account of the offer, and the master password agrees with it (see above).
+//! authorizes **its own** device, with the very keys it sent, **and the
+//! inviter's**, the bundle belongs to the account of the offer, and the master
+//! password agrees with it (see above).
 //!
 //! The plaintext and the account key are wiped from memory as soon as they are
 //! not needed. Deriving the master key takes a while (Argon2id, twice in
@@ -233,7 +251,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::account::{devlist_root, unlock, AccountBundle, UnlockedAccount};
+use crate::account::{check_same_account, devlist_root, unlock, AccountBundle, UnlockedAccount};
 use crate::aead::{open, seal};
 use crate::devices::{DeviceList, SignedDeviceOp, MAX_NAME_CHARS};
 use crate::identity::{
@@ -256,6 +274,8 @@ const MAX_URI_LEN: usize = 4096;
 const JOIN_MAC_LABEL: &[u8] = b"sanctum/v2/pair/join";
 /// Prefix of the message the inviter signs in a [`PairingChallenge`].
 const CHALLENGE_LABEL: &[u8] = b"sanctum/v2/pair/challenge";
+/// Prefix of the message the device-list root signs for the joiner in a [`Welcome`].
+const ROOT_LABEL: &[u8] = b"sanctum/v2/pair/root";
 /// HKDF `info` deriving the SAS from the session key.
 const SAS_INFO: &[u8] = b"sanctum/v2/pair/sas";
 /// HKDF `info` deriving the key of the Welcome from the session key.
@@ -408,9 +428,10 @@ pub struct JoinedAccount {
     /// The identity of the device list (see [`DeviceList::list_id`]).
     pub list_id: [u8; 16],
     /// The root that the device list starts from (see
-    /// [`DeviceList::pinned_root`]): checked to be the one the master password
-    /// derives ([`devlist_root`]).
-    pub devlist_root: DevicePublic,
+    /// [`DeviceList::pinned_root`]), signed for this pairing by the root that the
+    /// master password derives. The two differ once the password has changed:
+    /// what [`devlist_root`] gives is the list's *current* root.
+    pub pinned_root: DevicePublic,
     /// The operations of the device list, the joiner's own `Add` included, as
     /// [`DeviceList::from_ops`] kept them.
     pub device_ops: Vec<SignedDeviceOp>,
@@ -566,7 +587,9 @@ impl InviterAwaitingConfirm {
     /// ([`DeviceList::add`]), under the name the joiner gave and the timestamp
     /// `clock.tick(now_ms)`, and seals the Welcome: the account key of `acc`,
     /// `bundle`, and the whole of `devices` (its [`list_id`](DeviceList::list_id),
-    /// [pinned root](DeviceList::pinned_root) and [operations](DeviceList::ops)).
+    /// [pinned root](DeviceList::pinned_root) and [operations](DeviceList::ops)),
+    /// with the signature of `root` over the session, the list and its pinned
+    /// root.
     ///
     /// `root` is [`devlist_root`]: ask the user for
     /// the master password again, derive it, call this, and drop it. The caller
@@ -574,7 +597,10 @@ impl InviterAwaitingConfirm {
     /// devices, as any other.
     ///
     /// `acc` must come from `bundle` (see [`account`](crate::account)), and
-    /// `devices` is the device list of the account.
+    /// `devices` is the device list of the account. After a password change,
+    /// rotate the root of `devices` ([`DeviceList::rotate_root`]) before pairing:
+    /// otherwise its current root is not the one the new password derives, and
+    /// the joiner refuses the Welcome.
     ///
     /// Nothing is changed unless the Welcome is made, except when the joiner is
     /// revoked (see Errors); `clock` may have moved on in any case.
@@ -585,6 +611,9 @@ impl InviterAwaitingConfirm {
     ///   offer.
     /// - [`CoreError::PairingMismatch`] if the account of `acc`, `bundle` or
     ///   `devices` is not the one of the offer.
+    /// - [`CoreError::Malformed`] if `acc` does not hold the account key of
+    ///   `bundle` (another device has rotated it), or `bundle` is not a valid
+    ///   version 2 bundle.
     /// - [`CoreError::Unauthorized`] if `root` is not the current root of
     ///   `devices` ([`DeviceList::add`]), or the joiner is not authorized in the
     ///   list after the `Add`: its id was revoked (revocation is for good: it
@@ -607,6 +636,7 @@ impl InviterAwaitingConfirm {
         {
             return Err(CoreError::PairingMismatch);
         }
+        check_same_account(acc, bundle)?;
 
         devices.add(
             root,
@@ -618,12 +648,15 @@ impl InviterAwaitingConfirm {
             return Err(CoreError::Unauthorized);
         }
 
+        // `root` is the current root of `devices`: `add` accepts no other.
+        let (list_id, pinned_root) = (devices.list_id(), devices.pinned_root());
         let content = wiped_json(&WelcomeOut {
             bundle,
             account_key: KeyOut(acc.account_key()),
-            list_id: devices.list_id(),
-            pinned_root: devices.pinned_root(),
+            list_id,
+            pinned_root,
             device_ops: devices.ops(),
+            root_sig: root.sign(&root_message(&self.transcript, &list_id, pinned_root)),
         });
         Ok(Welcome {
             sealed: seal(&self.welcome_key, &content, &self.transcript),
@@ -811,9 +844,11 @@ impl JoinerAwaitingWelcome {
     /// derivations: the offer has not expired; the Welcome opens; it holds an
     /// account of the offer; its bundle's KDF parameters are within the
     /// security floor and ceiling; the device list rebuilt from its pinned root
-    /// authorizes this device **and the inviter**; `password` unlocks the bundle
-    /// to the very account key the Welcome delivers; and the device-list root
-    /// that `password` derives is the very root the Welcome pins.
+    /// authorizes this device, with the keys it sent, **and the inviter**;
+    /// `password` unlocks the bundle to the very account key the Welcome
+    /// delivers; the device-list root that `password` derives is the list's
+    /// current root; and that root signed this session, the list id and the
+    /// pinned root.
     ///
     /// # Errors
     ///
@@ -832,7 +867,8 @@ impl JoinerAwaitingWelcome {
     /// - [`CoreError::PairingMismatch`] if the account of the bundle is not the
     ///   one of the offer, the device list does not authorize this device and
     ///   the inviter, the account key that `password` unlocks is not the one the
-    ///   Welcome delivers, or the root `password` derives is not the one it pins.
+    ///   Welcome delivers, or the root `password` derives is not the current root
+    ///   of the list or has not signed what the Welcome pins for this session.
     pub fn on_welcome(
         self,
         w: &Welcome,
@@ -847,6 +883,7 @@ impl JoinerAwaitingWelcome {
             list_id,
             pinned_root,
             device_ops,
+            root_sig,
         } = serde_json::from_slice(&content)
             .map_err(|_| malformed("welcome does not hold an account"))?;
         // Done with the plaintext (it holds the account key's base64): wipe it now.
@@ -858,7 +895,11 @@ impl JoinerAwaitingWelcome {
         bundle.kdf.validate()?;
         let list =
             DeviceList::from_ops(bundle.account_id, list_id, pinned_root.clone(), device_ops);
-        if !(list.is_authorized(&self.joiner.id()) && list.is_authorized(&self.inviter_id)) {
+        let joined = list
+            .active()
+            .iter()
+            .any(|(device, _)| *device == self.joiner);
+        if !(joined && list.is_authorized(&self.inviter_id)) {
             return Err(CoreError::PairingMismatch);
         }
 
@@ -867,15 +908,23 @@ impl JoinerAwaitingWelcome {
         if account.account_key() != &account_key.0 {
             return Err(CoreError::PairingMismatch);
         }
-        if devlist_root(password, &bundle)?.public() != pinned_root {
+        // The list's current root being the user's proves nothing about where the list starts:
+        // anybody can sign a `RotateRoot` to a public key. The signature does.
+        let root = devlist_root(password, &bundle)?.public();
+        if list.current_root() != Some(&root) {
             return Err(CoreError::PairingMismatch);
         }
+        root.verify(
+            &root_message(&self.transcript, &list_id, &pinned_root),
+            &root_sig,
+        )
+        .map_err(|_| CoreError::PairingMismatch)?;
 
         Ok(JoinedAccount {
             bundle,
             account_key: account_key.0,
             list_id,
-            devlist_root: pinned_root,
+            pinned_root,
             device_ops: list.ops().to_vec(),
         })
     }
@@ -895,6 +944,7 @@ struct WelcomeOut<'a> {
     list_id: [u8; 16],
     pinned_root: &'a DevicePublic,
     device_ops: &'a [SignedDeviceOp],
+    root_sig: HybridSignature,
 }
 
 /// The Welcome as the joiner reads it.
@@ -906,6 +956,7 @@ struct WelcomeIn {
     list_id: [u8; 16],
     pinned_root: DevicePublic,
     device_ops: Vec<SignedDeviceOp>,
+    root_sig: HybridSignature,
 }
 
 /// A secret key as base64url text, written straight from the key.
@@ -1020,6 +1071,12 @@ fn transcript(
 /// ct.x25519_eph || ct.mlkem768_ct`.
 fn challenge_message(transcript: &[u8; 32], ct: &HybridCiphertext) -> Vec<u8> {
     [CHALLENGE_LABEL, transcript, &ct.x25519_eph, &ct.mlkem768_ct].concat()
+}
+
+/// What the device-list root signs: `"sanctum/v2/pair/root" || transcript ||
+/// list_id || fingerprint(pinned_root)`, all of fixed length.
+fn root_message(transcript: &[u8; 32], list_id: &[u8; 16], pinned_root: &DevicePublic) -> Vec<u8> {
+    [ROOT_LABEL, transcript, list_id, &pinned_root.fingerprint()].concat()
 }
 
 /// `HMAC-SHA-256(token, "sanctum/v2/pair/join" || joiner_public || name_len ||

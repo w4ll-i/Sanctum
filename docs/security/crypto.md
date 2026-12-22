@@ -288,10 +288,12 @@ An `hlc` in binary is `wall_ms` (u64 big-endian) `|| counter` (u32 big-endian)
 | `sanctum/v2/sig` | signature prefix, on **every** signature | `sig_message(m) = label \|\| m`, signed by Ed25519 and by ML-DSA-65 |
 | `sanctum/v2/devop` | device operation | `sig_message(label \|\| JSON([account_id, list_id, op, hlc, signer]))` |
 | `sanctum/v2/pair/challenge` | pairing challenge | `sig_message(label \|\| transcript (32) \|\| x25519_eph (32) \|\| mlkem_ct (1088))` |
+| `sanctum/v2/pair/root` | device-list root, for one pairing | `sig_message(label \|\| transcript (32) \|\| list_id (16) \|\| fingerprint(pinned_root) (32))` |
 | `sanctum/v2/pair/join` | HMAC-SHA-256 keyed with the 16-byte token | `label \|\| JSON(joiner_public) \|\| name_len (u32 BE) \|\| name` |
 | `sanctum/v2/devpub` | SHA-256, device fingerprint | `label \|\| x25519 (32) \|\| mlkem768_ek (1184) \|\| ed25519 (32) \|\| mldsa65_vk (1952)` |
 
-In `JSON([...])`, `list_id` is base64url text.
+In `JSON([...])`, `list_id` is base64url text; in `sanctum/v2/pair/root` it is
+its 16 bytes.
 
 The rows are pinned by the tests below and by those in the sections that follow.
 
@@ -618,11 +620,16 @@ sequenceDiagram
     I-->>U: shows six digits and the device name
     J-->>U: shows six digits
     U->>I: compares, confirms, types the master password
-    Note over I: sign the Add with the root, seal the Welcome
+    Note over I: derive the root, sign the Add with it
+    Note over I: sign transcript, list id and pinned root with the root
+    Note over I: seal the Welcome
     U->>J: confirms the code
-    I->>J: Welcome (bundle, account key, list id, pinned root, device operations)
+    I->>J: Welcome (bundle, account key, list id, pinned root, device operations, root signature)
     U->>J: types the master password
-    Note over J: open, check, rebuild the device list
+    Note over J: open, rebuild the list, check that both devices are in it
+    Note over J: unlock the bundle, compare the account key
+    Note over J: derive the root, compare it with the current root of the list
+    Note over J: verify the root signature, then accept
 ```
 
 The offer is `sanctum://pair?d=<base64url(JSON)>`, format version 2, at most
@@ -632,6 +639,7 @@ The offer is `sanctum://pair?d=<base64url(JSON)>`, format version 2, at most
 transcript = SHA-256(JSON(offer) || JSON(joiner_public) || name_len || name || JSON(inviter_public))
 k          = hybrid key exchange to the joiner, context = transcript
 signature  = inviter signs "sanctum/v2/pair/challenge" || transcript || x25519_eph || mlkem_ct
+root_sig   = root signs "sanctum/v2/pair/root" || transcript || list_id || fingerprint(pinned_root)
 sas        = u32be(first 4 bytes of HKDF(k, "sanctum/v2/pair/sas")) mod 1000000, six digits
 welcome    = seal(HKDF(k, "sanctum/v2/pair/welcome"), JSON(content), aad = transcript)
 ```
@@ -642,10 +650,24 @@ What each side relies on:
   code. Other people may have seen it too.
 - The joiner accepts a challenge because the inviter's keys match the
   fingerprint in the QR code and the signature covers this exact request.
-- The joiner accepts the Welcome only if the master password typed on it
-  unlocks the delivered bundle to the delivered account key **and** derives the
-  delivered pinned root, and the rebuilt device list authorizes both devices.
-  The bundle's KDF parameters are bounds-checked first.
+- The joiner accepts the Welcome only if all of this holds: the rebuilt device
+  list authorizes the inviter and the joiner, with the very keys it sent; the
+  master password typed on it unlocks the delivered bundle to the delivered
+  account key; that password derives the list's **current** root; and that root
+  signed this transcript, the list id and the pinned root. The bundle's KDF
+  parameters are bounds-checked first.
+
+**Why the root signs.** After a password change the current root is no longer the
+pinned one, so the joiner cannot derive the pinned root. Checking only that the
+current root is the user's would not be safe: a stolen device that is still
+trusted could pin a root of its own, sign a `RotateRoot` from it to the user's
+public root, and put an extra device in the snapshot. It does not have the
+master password, so it cannot make `root_sig`. A signature it saw in an earlier
+pairing covers another transcript.
+
+After a password change, the list's root has to be rotated before a device can
+be paired. `confirm` refuses an unlocked account whose key is not the one of the
+bundle.
 
 The joiner's device name is 1 to 64 characters. Control characters,
 bidirectional controls, most invisible characters and line separators are
@@ -686,6 +708,14 @@ Tests: `tests/pairing.rs::full_pairing_happy_path`,
 `tests/pairing.rs::a_welcome_in_the_documented_format_is_accepted`,
 `tests/pairing.rs::a_wrong_password_is_wrong_password`,
 `tests/pairing.rs::a_welcome_with_the_users_bundle_but_another_key_or_root_is_a_mismatch`,
+`tests/pairing.rs::pairing_works_after_password_changes`,
+`tests/pairing.rs::pairing_works_after_an_account_key_rotation`,
+`tests/pairing.rs::pairing_works_after_password_and_key_changes_together`,
+`tests/pairing.rs::a_forged_pin_that_hands_over_to_the_users_root_is_rejected`,
+`tests/pairing.rs::a_root_signature_from_another_pairing_does_not_verify`,
+`tests/pairing.rs::the_root_signature_covers_the_transcript_the_list_and_the_pin`,
+`tests/pairing.rs::a_joiner_revoked_in_the_list_is_a_mismatch`,
+`tests/pairing.rs::confirm_refuses_an_account_that_is_out_of_date`,
 `tests/pairing.rs::the_bundles_kdf_parameters_are_checked_before_deriving_anything`.
 
 ## Recovery
