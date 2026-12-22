@@ -314,6 +314,13 @@ pub fn decrypt_item(account_key: &SecretKey32, e: &EncryptedItem) -> Result<Item
 /// delivery can clear. So **synchronize fully and settle the conflicts of every
 /// item before rotating**.
 ///
+/// An item can be impossible to rotate: at the maximum timestamp there may be no
+/// newer `hlc` to give it (see [`edit_hlc`](crate::sync::merge::edit_hlc)), and
+/// this returns `Malformed`. A loop over the vault must handle an error **item by
+/// item**, not stop at the first one, or a single such item would block the
+/// rotation of all the others. For that item, decrypt it under `old` and encrypt
+/// the content under `new` with a new item id (a tombstone has nothing to copy).
+///
 /// # Errors
 ///
 /// - [`CoreError::Decrypt`] if `old` does not unwrap the key, or the blob (or

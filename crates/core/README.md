@@ -29,16 +29,23 @@ The design is described in [docs/security/crypto.md](../../docs/security/crypto.
 
 ```rust
 use sanctum_core::account::{create_account, unlock};
-use sanctum_core::identity::DeviceId;
+use sanctum_core::identity::DeviceIdentity;
 use sanctum_core::kdf::KdfParams;
 use sanctum_core::sync::hlc::HlcClock;
+use sanctum_core::sync::merge::edit_hlc;
 use sanctum_core::vault::{decrypt_item, encrypt_item, Item, ItemKind};
 
 # fn main() -> Result<(), sanctum_core::CoreError> {
+// `KdfParams::MIN` only keeps this example fast. An application uses
+// `KdfParams::DESKTOP`, or parameters measured on the user's device.
 let (bundle, account) = create_account("correct horse battery staple", KdfParams::MIN)?;
 
-let note = Item {
-    id: uuid::Uuid::from_u128(1),
+// Each device has its own identity, and stamps what it writes with its id.
+let device = DeviceIdentity::generate();
+let mut clock = HlcClock::new(device.public().id());
+
+let mut note = Item {
+    id: uuid::Uuid::from_u128(1), // a random id in an application
     kind: ItemKind::SecureNote,
     name: "Door code".into(),
     folder_id: None,
@@ -47,15 +54,24 @@ let note = Item {
     notes: "4071".into(),
     custom_fields: Vec::new(),
     password_history: Vec::new(),
-    created_ms: 0,
-    updated_ms: 0,
+    created_ms: 1_000,
+    updated_ms: 1_000,
 };
-let mut clock = HlcClock::new(DeviceId([7; 16]));
-let stored = encrypt_item(account.account_key(), &note, clock.tick(1_000), None, &[])?;
+let stamp = edit_hlc(&mut clock, None, 1_000);
+let first = encrypt_item(account.account_key(), &note, stamp, None, &[])?;
 
-// `bundle` and `stored` hold no plaintext and can be saved anywhere.
+// An edit is a new version, stamped after the one it follows.
+note.notes = "5182".into();
+note.updated_ms = 2_000;
+let stamp = edit_hlc(&mut clock, Some(&first.hlc), 2_000);
+let second = encrypt_item(account.account_key(), &note, stamp, Some(first.hlc), &[])?;
+assert!(second.hlc > first.hlc);
+
+// `bundle` and the encrypted items hold no plaintext content, but they are not
+// harmless: whoever has the bundle can try passwords offline, and ids, sizes,
+// timestamps and device ids are readable.
 let again = unlock("correct horse battery staple", &bundle)?;
-assert_eq!(decrypt_item(again.account_key(), &stored)?, note);
+assert_eq!(decrypt_item(again.account_key(), &second)?, note);
 # Ok(())
 # }
 ```

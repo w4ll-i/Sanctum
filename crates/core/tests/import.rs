@@ -1013,6 +1013,35 @@ fn sanctum_v1_bad_structure() {
 }
 
 #[test]
+fn sanctum_v1_applies_neither_the_v2_floor_nor_nfc() {
+    use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    // Far below the v2 floor, the shortest salt, and a password that NFC would change.
+    let kdf = json!({
+        "algorithm": "argon2id", "iterations": 1, "memory": 8, "parallelism": 1,
+        "salt": "ab".repeat(16),
+    });
+    let (decomposed, composed) = ("cafe\u{301}", "caf\u{e9}");
+    let iv = [7u8; 12];
+    let mut protected = vec![9u8; 32];
+    Aes256Gcm::new(&v1_vault_key(decomposed, &kdf).into())
+        .encrypt_in_place(&iv.into(), &[], &mut protected)
+        .unwrap();
+    let export = json!({
+        "version": 1,
+        "kdfParams": kdf,
+        "protectedSymmetricKey": STANDARD.encode([&iv[..], &protected].concat()),
+        "items": [],
+    })
+    .to_string();
+
+    let import = |password| import_sanctum_v1(export.as_bytes(), password, NOW);
+    assert!(import(decomposed).unwrap().items.is_empty());
+    assert_eq!(import(composed).unwrap_err(), CoreError::WrongPassword);
+}
+
+#[test]
 fn sanctum_v1_damaged_items_are_skipped_with_a_warning() {
     let data = v1_with(|e| {
         let text = e["items"][0]["encrypted_data"].as_str().unwrap().to_owned();
@@ -1180,14 +1209,10 @@ fn repeated_keepass_elements_are_capped() {
     );
 }
 
-/// The fixture's key material with these plaintexts, sealed with its own key.
-fn v1_export_with_items(plaintexts: &[String]) -> Vec<u8> {
-    use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
+/// The key that wraps a v1 symmetric key, derived here with the parameters of `kdf`.
+fn v1_vault_key(password: &str, kdf: &Value) -> [u8; 32] {
     use argon2::{Algorithm, Argon2, Params, Version};
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-    let mut export: Value = serde_json::from_slice(V1_EXPORT).unwrap();
-    let kdf = &export["kdfParams"];
     let number = |name: &str| u32::try_from(kdf[name].as_u64().unwrap()).unwrap();
     let salt_hex = kdf["salt"].as_str().unwrap();
     let salt: Vec<u8> = (0..salt_hex.len())
@@ -1203,13 +1228,22 @@ fn v1_export_with_items(plaintexts: &[String]) -> Vec<u8> {
     .unwrap();
     let mut master = [0u8; 32];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(V1_PASSWORD.as_bytes(), &salt, &mut master)
+        .hash_password_into(password.as_bytes(), &salt, &mut master)
         .unwrap();
     let mut vault_key = [0u8; 32];
     hkdf::Hkdf::<sha2::Sha256>::new(Some(b"sanctum-v1-vault-key"), &master)
         .expand(b"vault", &mut vault_key)
         .unwrap();
+    vault_key
+}
 
+/// The fixture's key material with these plaintexts, sealed with its own key.
+fn v1_export_with_items(plaintexts: &[String]) -> Vec<u8> {
+    use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut export: Value = serde_json::from_slice(V1_EXPORT).unwrap();
+    let vault_key = v1_vault_key(V1_PASSWORD, &export["kdfParams"]);
     let protected = STANDARD
         .decode(export["protectedSymmetricKey"].as_str().unwrap())
         .unwrap();

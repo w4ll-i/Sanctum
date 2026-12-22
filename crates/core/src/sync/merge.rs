@@ -45,7 +45,8 @@
 //!   [`edit_hlc`] stamps edits that way, skewed clocks included, and a record
 //!   that breaks the rule is `Malformed`: nobody writes one, and
 //!   [`apply_remote_verified`] rejects it. Dropping can *clear* the flag: an unseen edit that 20 newer
-//!   versions have pushed out is gone, and no longer reported.
+//!   versions have pushed out is gone, and no longer reported. One that arrives
+//!   when it is already too old is in [`MergeReport::dropped`].
 //! - Links are data: on the unverified relay path they can be forged, to a newer
 //!   version or even into a cycle. Following them always ends, and the result is
 //!   still the same in any order, so this only affects what the relay's own flag
@@ -59,7 +60,8 @@
 //!
 //! - A **client** holds the account key and must use [`apply_remote_verified`],
 //!   which authenticates every incoming record before it can touch the store.
-//! - [`apply_remote`] does no authentication. It is meant for the **relay
+//! - [`apply_remote`] does no authentication (it only refuses oversized
+//!   `merged` lists). It is meant for the **relay
 //!   server**, which never has the account key and only forwards ciphertext. A
 //!   client that called it would let whoever sits between the server and the
 //!   client forge deletions or overwrite items: the hlc and the lineage of a
@@ -164,21 +166,39 @@ impl ItemStore for MemoryStore {
 /// What a call to [`apply_remote`] or [`apply_remote_verified`] did, one entry
 /// per incoming record (so an id can appear more than once, and in more than
 /// one list when a batch holds several versions of it).
+///
+/// Every record is in exactly one of `applied`, `ignored`, `dropped` and
+/// `rejected`; `conflicts` and `skewed` say more about some of them.
+///
+/// Unlike the stored state, **the report depends on the order of delivery**: it
+/// says what each record did when it came. An old edit that arrives first is
+/// `applied`, and nothing is reported when later versions push it out of the
+/// history; the same edit arriving last is `dropped`.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct MergeReport {
     /// The record changed the store: it became the current version, or went
     /// into the history of an item.
     pub applied: Vec<Uuid>,
-    /// The record changed nothing: already known (the same version again),
-    /// older than everything the history still keeps, or it lost a tie against
-    /// a different record with the same `hlc` (see the module documentation).
+    /// The record changed nothing: already known (the same version again), or
+    /// it lost a tie against a different record with the same `hlc` (see the
+    /// module documentation).
     pub ignored: Vec<Uuid>,
+    /// Records that were not kept because they are older than everything in a
+    /// full history (see [`HISTORY_CAP`]). The store is unchanged.
+    ///
+    /// This can be an edit that nobody here has seen and that is now lost to
+    /// this store: tell the user, or keep the record elsewhere. It can also be
+    /// harmless: an ordinary ancestor of the kept versions, or a version that
+    /// was here once, left the history, and is delivered again. The store does
+    /// not remember what left it, so these cases **cannot be told apart** here.
+    pub dropped: Vec<Uuid>,
     /// Records that were applied and left their item in conflict.
     pub conflicts: Vec<Uuid>,
     /// Records whose timestamp is too far ahead of `now_ms` for the clock to
     /// follow (see [`HlcClock::observe`]). They are merged all the same (an
     /// authentic record is data, whatever its clock says), so these ids also
-    /// appear in `applied` or `ignored`; the clock is left untouched.
+    /// appear in `applied`, `ignored` or `dropped`; the clock is left
+    /// untouched.
     ///
     /// Such a version stays the current one until something with a greater
     /// `hlc` replaces it, and the local clock does not catch up with it: an
@@ -186,9 +206,12 @@ pub struct MergeReport {
     /// end up in the history. Stamp edits with [`edit_hlc`], which goes past
     /// the version being edited, and surface this list to the user.
     pub skewed: Vec<Uuid>,
-    /// Records refused by [`apply_remote_verified`] because they do not
-    /// authenticate or are malformed. They are never stored and never touch the clock. Always
-    /// empty for [`apply_remote`].
+    /// Records that were refused: never stored, and never shown to the clock.
+    ///
+    /// - [`apply_remote_verified`] refuses those that do not authenticate or are
+    ///   malformed.
+    /// - [`apply_remote`] only refuses a `merged` list of more than
+    ///   [`HISTORY_CAP`] entries.
     pub rejected: Vec<Uuid>,
 }
 
@@ -216,9 +239,17 @@ pub struct MergeReport {
 /// stamped version (so that it becomes the item's current one) before stamping
 /// the same item again; otherwise two different records could share an `hlc`.
 ///
-/// "Greater than `current`" holds everywhere except at the absolute maximum
-/// timestamp, where there is nothing above (see [`HlcClock`]); an edit there can
-/// be refused as malformed.
+/// # The maximum timestamp
+///
+/// "Greater than `current`" holds everywhere except at the absolute maximum,
+/// `(u64::MAX, u32::MAX)`, where only a greater device id is above (see
+/// [`HlcClock`]). For any other device the result is then not greater than
+/// `current`, and writing with it is refused as
+/// [`Malformed`](crate::CoreError::Malformed): the item cannot be edited,
+/// deleted, resolved or rotated there. Only a holder of the account key can have
+/// made such a version (a broken or hostile device). It can still be decrypted:
+/// the caller copies the content to an item with a **new id**, and hides the old
+/// one, which it cannot delete.
 pub fn edit_hlc(clock: &mut HlcClock, current: Option<&Hlc>, now_ms: u64) -> Hlc {
     let ticked = clock.tick(now_ms);
     let Some(current) = current else {
@@ -270,6 +301,16 @@ pub fn apply_local(store: &mut impl ItemStore, e: EncryptedItem) {
 /// This is for the relay server, which has no account key. A client must use
 /// [`apply_remote_verified`] instead.
 ///
+/// The only check is on the length of `merged`: a record that lists more than
+/// [`HISTORY_CAP`] versions goes to [`MergeReport::rejected`] and is not
+/// stored, without moving the clock. No client would accept it, and every merge of the
+/// item would have to go through the list again.
+///
+/// This does not make the relay safe against large inputs. By the time a record
+/// gets here it is already in memory. **The relay must itself bound the size of a
+/// record** (its blob above all) **and the number of records in a batch**, before
+/// parsing them.
+///
 /// Each record is first shown to `clock` ([`HlcClock::observe`]), so that the
 /// next local edit is ordered after everything received; a record too far in
 /// the future does not move the clock and is listed in
@@ -282,6 +323,10 @@ pub fn apply_remote(
 ) -> MergeReport {
     let mut report = MergeReport::default();
     for e in incoming {
+        if e.merged.len() > HISTORY_CAP {
+            report.rejected.push(e.id);
+            continue;
+        }
         absorb(store, clock, e, now_ms, &mut report);
     }
     report
@@ -294,7 +339,7 @@ pub fn apply_remote(
 /// forged deletion, a blob or key that was altered or moved to another item, a
 /// rewritten `hlc`, `prev_hlc`, `merged` or `deleted`, a record of another
 /// account), or whose `prev_hlc` or `merged` is not valid, goes to
-/// [`MergeReport::rejected`] and is dropped: it does not reach the store and does
+/// [`MergeReport::rejected`]: it does not reach the store and does
 /// not move the clock. The others are merged exactly as by [`apply_remote`].
 ///
 /// Authentication tells that a record is genuine, not that it is recent: an
@@ -343,12 +388,17 @@ fn absorb(
             }
         }
         Outcome::Ignored => report.ignored.push(id),
+        Outcome::Dropped => report.dropped.push(id),
     }
 }
 
 enum Outcome {
-    Applied { conflict: bool },
+    Applied {
+        conflict: bool,
+    },
     Ignored,
+    /// Not kept: older than a full history.
+    Dropped,
 }
 
 /// The single merge step, shared by local and remote versions: the new state of
@@ -356,6 +406,7 @@ enum Outcome {
 /// written only if it differs from what the store holds.
 fn merge_one(store: &mut impl ItemStore, incoming: EncryptedItem) -> Outcome {
     let existing = store.get(&incoming.id);
+    let hlc = incoming.hlc;
 
     let mut versions = Vec::new();
     if let Some(old) = &existing {
@@ -369,12 +420,17 @@ fn merge_one(store: &mut impl ItemStore, incoming: EncryptedItem) -> Outcome {
         return Outcome::Ignored;
     };
     let conflict = !heads(&current, &history).is_empty();
+    let kept = hlc == current.hlc || history.iter().any(|version| version.hlc == hlc);
 
     let local_seq = match &existing {
         Some(old)
             if (&old.current, &old.history, old.conflict) == (&current, &history, conflict) =>
         {
-            return Outcome::Ignored;
+            return if kept {
+                Outcome::Ignored
+            } else {
+                Outcome::Dropped
+            };
         }
         // Only the history (or the flag) moved: there is nothing new to push.
         Some(old) if old.current == current => old.local_seq,
@@ -386,7 +442,12 @@ fn merge_one(store: &mut impl ItemStore, incoming: EncryptedItem) -> Outcome {
         conflict,
         local_seq,
     });
-    Outcome::Applied { conflict }
+    if kept {
+        Outcome::Applied { conflict }
+    } else {
+        // Only for a stored item that this module did not write.
+        Outcome::Dropped
+    }
 }
 
 /// Splits a set of versions into the current one and its history: one version

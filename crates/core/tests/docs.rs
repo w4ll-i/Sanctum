@@ -2,6 +2,8 @@
 //!
 //! - Every `sanctum/v2/...` label of `src/` is in the document, and the
 //!   document names none that the code does not have.
+//! - The same holds for the salt and the info of the Sanctum v1 import, in the
+//!   section about it.
 //! - Every test that the document cites, written `` `tests/file.rs::name` `` or
 //!   `` `src/file.rs::name` `` (relative to the crate), is a `#[test]` of that
 //!   file, and every section cites at least one.
@@ -60,6 +62,39 @@ fn every_label_of_the_code_is_documented() {
         stale.is_empty(),
         "in crypto.md but not in the code: {stale:?}"
     );
+}
+
+#[test]
+fn the_v1_import_strings_are_documented() {
+    let source = fs::read_to_string(crate_dir().join("src/import/sanctum_v1.rs")).unwrap();
+    let document = document();
+    let section = document
+        .split("\n## ")
+        .find(|section| section.starts_with("Sanctum v1 import"))
+        .expect("crypto.md has no section on the Sanctum v1 import");
+
+    // The byte strings of the module are its HKDF salt and info.
+    let literal = Regex::new(r#"\bb"([^"\n]+)""#).unwrap();
+    let code: BTreeSet<&str> = literal
+        .captures_iter(&source)
+        .map(|found| found.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(code.len(), 2, "expected one salt and one info: {code:?}");
+    for text in &code {
+        assert!(
+            section.contains(&format!("`{text}`")),
+            "not in the v1 section: {text}"
+        );
+    }
+    // Quoted, unlike the link to the section.
+    let v1_label = Regex::new(r#"[`"](sanctum-v1-[^`"\n]+)[`"]"#).unwrap();
+    for found in v1_label.captures_iter(&document) {
+        let text = &found[1];
+        assert!(
+            code.contains(text),
+            "in crypto.md but not in the code: {text}"
+        );
+    }
 }
 
 #[test]

@@ -13,7 +13,8 @@ use sanctum_core::sync::merge::{
     MemoryStore, MergeReport, StoredItem, HISTORY_CAP,
 };
 use sanctum_core::vault::{
-    encrypt_item, reencrypt_item, tombstone, verify_item, EncryptedItem, Item, ItemKind,
+    decrypt_item, encrypt_item, reencrypt_item, tombstone, verify_item, EncryptedItem, Item,
+    ItemKind,
 };
 use sanctum_core::{CoreError, SecretKey32};
 use uuid::Uuid;
@@ -594,16 +595,52 @@ fn history_cap_applies_when_everything_arrives_at_once_too() {
 }
 
 #[test]
-fn a_version_older_than_the_whole_history_is_ignored() {
+fn an_edit_older_than_the_whole_history_is_reported_as_dropped() {
     let mut store = MemoryStore::new();
     let versions = chain(25);
     remote(&mut store, versions.clone());
     let before = stored(&store, 1);
 
-    // v1 fell off the history long ago: delivering it again changes nothing.
+    // A concurrent edit of version 2 that nobody here has ever seen, next to a duplicate of a
+    // version that is still in the history.
+    let late = live(1, hlc(3, 0, 2), Some(at(2)));
+    let report = remote(&mut store, vec![late.clone(), versions[10].clone()]);
+
+    assert_eq!(
+        report,
+        MergeReport {
+            dropped: vec![uuid(1)],
+            ignored: vec![uuid(1)],
+            ..MergeReport::default()
+        }
+    );
+    assert_eq!(stored(&store, 1), before);
+
+    // The report depends on the order of delivery, the stored state does not: had the edit come
+    // first, it would have been applied, then pushed out without a word.
+    let mut early = MemoryStore::new();
+    let mut order = vec![late];
+    order.extend(versions);
+    let report = remote(&mut early, order);
+    assert_eq!(report.applied.len(), 26);
+    assert!(report.dropped.is_empty());
+    assert_eq!(state(&early, uuid(1)), state(&store, uuid(1)));
+}
+
+#[test]
+fn a_version_delivered_again_after_leaving_the_history_is_dropped_too() {
+    // The store does not remember what it evicted, so this looks the same as an edit never seen.
+    let mut store = MemoryStore::new();
+    let versions = chain(25);
+    for version in &versions {
+        assert_eq!(remote(&mut store, vec![version.clone()]).applied, [uuid(1)]);
+    }
+    let before = stored(&store, 1);
+
     let report = remote(&mut store, vec![versions[0].clone()]);
 
-    assert_eq!(report.ignored, vec![uuid(1)]);
+    assert_eq!(report.dropped, vec![uuid(1)]);
+    assert!(report.ignored.is_empty());
     assert!(report.applied.is_empty());
     assert_eq!(stored(&store, 1), before);
 }
@@ -907,6 +944,43 @@ fn same_hlc_different_content_converges() {
         .unwrap()
         .clone();
     assert_eq!(results[0], expected);
+}
+
+// ---------------------------------------------------------------------------
+// What the relay refuses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_relay_refuses_a_merged_list_over_the_cap() {
+    let mut store = MemoryStore::new();
+    let mut clock = clock();
+    let v1 = live(1, at(50), None);
+    apply_remote(&mut store, &mut clock, vec![v1.clone()], NOW);
+    let (before, clock_before) = (stored(&store, 1), clock.last());
+
+    let entries = |count: usize| (1..=count as u64).map(at).collect::<Vec<_>>();
+    let too_long = resolving(1, at(NOW + 5_000), v1.hlc, entries(HISTORY_CAP + 1));
+    let new_item = resolving(2, at(60), at(59), entries(1_000));
+    let report = apply_remote(&mut store, &mut clock, vec![too_long, new_item], NOW);
+
+    assert_eq!(
+        report,
+        MergeReport {
+            rejected: vec![uuid(1), uuid(2)],
+            ..MergeReport::default()
+        }
+    );
+    assert_eq!(stored(&store, 1), before);
+    assert!(store.get(&uuid(2)).is_none());
+    assert_eq!(clock.last(), clock_before);
+
+    // Only the length is checked: the relay cannot tell more without the key.
+    let mut backwards = entries(HISTORY_CAP);
+    backwards.reverse();
+    let longest = resolving(1, at(70), v1.hlc, backwards);
+    let report = apply_remote(&mut store, &mut clock, vec![longest.clone()], NOW);
+    assert_eq!(report.applied, vec![uuid(1)]);
+    assert_eq!(stored(&store, 1).current, longest);
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,6 +1309,44 @@ fn edit_hlc_goes_one_step_past_a_current_that_is_ahead_of_the_clock() {
 }
 
 #[test]
+fn an_item_at_the_maximum_timestamp_can_only_be_copied() {
+    let (a, b) = (account_key(), key_b());
+    let last = hlc(u64::MAX, u32::MAX, 10);
+    let stuck = encrypt_item(&a, &note(1), last, None, &[]).unwrap();
+    let mut store = MemoryStore::new();
+    let mut mine = clock();
+    let report = verified(&mut store, &mut mine, vec![stuck.clone()]);
+    assert_eq!((report.applied.len(), report.skewed.len()), (1, 1));
+
+    // Nothing is above it for a device whose id is not greater (here 9, against 10): no edit,
+    // deletion, resolution or rotation.
+    let stamp = edit_hlc(&mut mine, Some(&last), NOW);
+    assert!(stamp < last);
+    let malformed = |result: Result<EncryptedItem, CoreError>| {
+        assert!(matches!(result, Err(CoreError::Malformed(_))));
+    };
+    malformed(encrypt_item(&a, &note(1), stamp, Some(last), &[]));
+    malformed(tombstone(&a, uuid(1), stamp, Some(last), &[]));
+    malformed(reencrypt_item(&a, &b, &stuck, stamp));
+
+    // A greater device id still has one step left.
+    let mut greater = HlcClock::new(DeviceId([11; 16]));
+    let stamp = edit_hlc(&mut greater, Some(&last), NOW);
+    assert!(stamp > last);
+    tombstone(&a, uuid(1), stamp, Some(last), &[]).unwrap();
+
+    // The content is still readable, and the clock was not dragged along: a copy under a new id
+    // is an ordinary item.
+    let mut copy = decrypt_item(&a, &stuck).unwrap();
+    copy.id = uuid(2);
+    let stamp = edit_hlc(&mut mine, None, NOW);
+    assert_eq!(stamp.wall_ms, NOW);
+    let copied = encrypt_item(&a, &copy, stamp, None, &[]).unwrap();
+    let next = edit_hlc(&mut mine, Some(&copied.hlc), NOW);
+    reencrypt_item(&a, &b, &copied, next).unwrap();
+}
+
+#[test]
 fn edit_hlc_rolls_over_to_the_next_millisecond_on_counter_overflow() {
     let mut clock = clock();
     let current = hlc(NOW + 1_000, u32::MAX, 4);
@@ -1288,6 +1400,8 @@ enum Merges {
     Some(Vec<usize>),
     /// The newest ones it may name, as many as allowed.
     All,
+    /// One entry too many, which not even the relay takes (`All` for an honest device).
+    TooMany,
 }
 
 /// Which versions a generated one may follow or merge.
@@ -1295,7 +1409,7 @@ enum Merges {
 enum Links {
     /// Only older ones, and `merged` lists that are valid: what honest devices write.
     Honest,
-    /// Any, itself included: cycles, unsorted lists, repetitions. What the unverified path may
+    /// Any, itself included: cycles, unsorted lists, repetitions, lists that are too long. What the unverified path may
     /// receive.
     Any,
 }
@@ -1310,9 +1424,10 @@ fn arb_draft() -> impl Strategy<Value = Draft> {
         prop::bool::weighted(0.2),
         prop::option::weighted(0.9, prop_oneof![3 => Just(0usize), 1 => 0usize..64]),
         prop_oneof![
-            6 => Just(Merges::Some(Vec::new())),
+            5 => Just(Merges::Some(Vec::new())),
             2 => prop::collection::vec(0usize..64, 1..4).prop_map(Merges::Some),
-            2 => Just(Merges::All),
+            4 => Just(Merges::All),
+            1 => Just(Merges::TooMany),
         ],
     )
         .prop_map(
@@ -1352,11 +1467,16 @@ fn build(drafts: &[Draft], links: Links) -> Vec<EncryptedItem> {
         let prev_hlc = draft.follows.as_ref().and_then(pick);
         let mut merged: Vec<Hlc> = match &draft.merges {
             Merges::Some(picks) => picks.iter().filter_map(pick).collect(),
-            Merges::All => candidates.clone(),
+            Merges::TooMany if links == Links::Any => {
+                (0..=HISTORY_CAP).filter_map(|k| pick(&k)).collect()
+            }
+            Merges::All | Merges::TooMany => {
+                let others = candidates.iter().filter(|h| Some(**h) != prev_hlc);
+                others.take(HISTORY_CAP).copied().collect()
+            }
         };
         if links == Links::Honest {
             merged.retain(|h| Some(*h) != prev_hlc);
-            merged.truncate(HISTORY_CAP);
             merged.sort();
             merged.dedup();
         }
@@ -1399,14 +1519,20 @@ fn state(store: &MemoryStore, id: Uuid) -> Option<State> {
         .map(|item| (item.current, item.history, item.conflict))
 }
 
+/// Whether the relay takes this record at all.
+fn acceptable(version: &EncryptedItem) -> bool {
+    version.merged.len() <= HISTORY_CAP
+}
+
 /// What the state of item `id` has to be once `delivered` has been merged, worked out from the
-/// set of versions alone, with none of the merge code: one version per hlc (the greater
+/// set of versions alone, with none of the merge code: the records whose `merged` list is not too
+/// long, one version per hlc (the greater
 /// serialization when two differ), the newest `HISTORY_CAP + 1` of them, the last of which is
 /// current, and a conflict if one of them is not among the ancestors of the current one.
 fn expected(delivered: &[EncryptedItem], id: Uuid) -> Option<State> {
     let json = |e: &EncryptedItem| serde_json::to_vec(e).unwrap();
     let mut by_hlc: BTreeMap<Hlc, EncryptedItem> = BTreeMap::new();
-    for version in delivered.iter().filter(|v| v.id == id) {
+    for version in delivered.iter().filter(|v| v.id == id && acceptable(v)) {
         match by_hlc.entry(version.hlc) {
             Entry::Vacant(slot) => {
                 slot.insert(version.clone());
@@ -1476,7 +1602,7 @@ fn the_generator_often_overflows_the_history() {
             (1..=3).any(|n| {
                 let mut distinct: Vec<Hlc> = versions
                     .iter()
-                    .filter(|v| v.id == uuid(n))
+                    .filter(|v| v.id == uuid(n) && acceptable(v))
                     .map(|v| v.hlc)
                     .collect();
                 distinct.sort();
@@ -1595,7 +1721,15 @@ proptest! {
         let report = apply_remote(&mut store, &mut clock(), versions.clone(), NOW);
 
         prop_assert!(report.applied.is_empty());
-        prop_assert_eq!(report.ignored.len(), versions.len());
+        let kept: BTreeSet<(Uuid, Hlc)> =
+            everything_in(&store).iter().map(|v| (v.id, v.hlc)).collect();
+        let ids = |wanted: &dyn Fn(&EncryptedItem) -> bool| -> Vec<Uuid> {
+            versions.iter().filter(|v| wanted(v)).map(|v| v.id).collect()
+        };
+        let is_kept = |v: &EncryptedItem| kept.contains(&(v.id, v.hlc));
+        prop_assert_eq!(report.rejected, ids(&|v| !acceptable(v)));
+        prop_assert_eq!(report.ignored, ids(&|v| acceptable(v) && is_kept(v)));
+        prop_assert_eq!(report.dropped, ids(&|v| acceptable(v) && !is_kept(v)));
         let after: Vec<_> = (1..=3u128).map(|n| store.get(&uuid(n))).collect();
         prop_assert_eq!(snapshot, after);
     }

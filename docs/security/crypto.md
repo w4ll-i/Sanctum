@@ -29,6 +29,10 @@ compact `serde_json` output, fields in declaration order, binary fields as
 URL-safe base64 without padding. HKDF is HKDF-SHA-512 (RFC 5869) with no salt
 and a 32-byte output.
 
+Everything here is about the v2 formats, which are the only ones the core
+writes. It can also read exports of Sanctum v1, whose cryptography is different
+and has a [section of its own](#sanctum-v1-import-read-only).
+
 ## Threat model
 
 The assets are the vault contents and the keys that open them.
@@ -50,8 +54,10 @@ The core has no password policy.
 `crates/core` has `#![forbid(unsafe_code)]`, opens no network connection or
 file, and reads no clock. Times are passed in by the caller. Public functions
 return `CoreError` on bad input instead of panicking. The documented
-exceptions are failures of the operating-system random generator and limits
-that no realistic input reaches.
+exceptions are failures of the operating-system random generator, limits that no
+realistic input reaches and, in debug builds only, an assertion in
+`add_recovery_key` that the unlocked account and the bundle have the same
+`account_id` (a programming error, which a release build does not detect).
 
 Tests: `tests/vault.rs::forged_tombstone_without_key_fails_verify`,
 `tests/devices.rs::stolen_device_cannot_add_or_revoke`,
@@ -129,7 +135,7 @@ with a 32-byte random salt and a 32-byte output.
 | Desktop default (`KdfParams::DESKTOP`) | 262144 (256 MiB) | 3 | 4 |
 | Ceiling (`KdfParams::MAX`) | 1048576 (1 GiB) | 10 | 16 |
 
-Parameters outside the floor and ceiling are refused (`WeakKdfParams`) before
+For a v2 account, parameters outside the floor and ceiling are refused (`WeakKdfParams`) before
 anything is derived. They come from stored data, so the floor stops a
 downgrade and the ceiling stops a hostile header from exhausting a device. The
 core does not calibrate parameters; the caller chooses them.
@@ -143,7 +149,7 @@ Tests: `tests/kdf.rs::floor_and_desktop_presets_have_the_documented_values`,
 
 ## Encryption envelope (AEAD)
 
-Every encrypted blob in the core is XChaCha20-Poly1305 in this layout:
+Every encrypted blob in the v2 formats is XChaCha20-Poly1305 in this layout:
 
 | Offset | Length | Content |
 |---|---|---|
@@ -174,7 +180,7 @@ Tests: `tests/aead.rs::envelope_layout`,
 
 ## Labels and input layouts
 
-Every domain-separation string of the core, with the exact input it is part of.
+Every domain-separation string of the v2 formats, with the exact input it is part of.
 `sig_message(m)` means the signature prefix applied to `m` (first row of the
 signature group).
 
@@ -196,7 +202,10 @@ signature group).
 | `sanctum/v2/pair/sas` | pairing session key | the label |
 | `sanctum/v2/pair/welcome` | pairing session key | the label |
 
-### AEAD associated data (before the two header bytes)
+### AEAD associated data
+
+This is the caller's `aad`. What the cipher authenticates is `0x02 || 0x01 || aad`:
+the two header bytes come first.
 
 | Label | Used for | `aad` |
 |---|---|---|
@@ -207,8 +216,8 @@ signature group).
 
 `prev` is `0x00`, or `0x01 || prev_hlc (28)`. `merged` is a count byte (0 to 20)
 followed by that many 28-byte `hlc`s. `deleted` is `0x00` or `0x01`. The total
-is 62 bytes, or 90 with a previous version, plus 28 per merged entry. The Welcome of a pairing uses the 32-byte
-transcript as its `aad`, with no label.
+is 62 bytes, or 90 with a previous version, plus 28 per merged entry. The
+Welcome of a pairing uses the 32-byte transcript as its `aad`, with no label.
 
 An `hlc` in binary is `wall_ms` (u64 big-endian) `|| counter` (u32 big-endian)
 `|| device_id` (16).
@@ -328,6 +337,11 @@ clear. The core does not check this; the application has to. If a device was
 stolen, do not let this delay the rotation for long: until it is done, the stolen
 key still works.
 
+**An item may be impossible to rotate** (see the maximum timestamp in
+[Merge](#merge-conflicts-and-clock-skew)). `reencrypt_item` then returns
+`Malformed`. The caller's loop has to handle errors item by item instead of
+stopping, or one such item blocks the rotation of the whole vault.
+
 Tests: `tests/vault.rs::blob_swapped_between_items_fails`,
 `tests/vault.rs::blob_replayed_with_new_hlc_fails`,
 `tests/vault.rs::tampered_prev_hlc_fails_decrypt`,
@@ -360,13 +374,24 @@ seen, not on their order.
   with the greater JSON serialization wins on every device.
 
 A client must use `apply_remote_verified`, which authenticates each record and
-rejects the rest. `apply_remote` checks nothing and is meant for a relay that
-has no key.
+rejects the rest. `apply_remote` is meant for a relay that has no key. It only
+refuses, as `MergeReport::rejected`, a record whose `merged` list has more than
+20 entries. **The relay must also bound the size of a record and the number of
+records in a batch**, before it parses them: the core does not.
 
 **Clocks.** Each device keeps a hybrid logical clock. It does not move for a
 received timestamp more than one day (86,400,000 ms) ahead of local time. Such
 a record is still merged and reported in `MergeReport::skewed`. `edit_hlc`
-stamps an edit above the version it replaces, even a skewed one.
+stamps an edit above the version it replaces, even a skewed one, with one
+exception.
+
+**The maximum timestamp.** Nothing is above the wall time and counter
+`(2^64 - 1, 2^32 - 1)` except the same with a greater device id. If a version
+carries it, a device whose id is not greater can no longer edit, delete, resolve
+or rotate the item: writing is refused as `Malformed`. Only a holder of the
+account key can make such a version, so this takes a broken or hostile device.
+There is no cap against it. The content can still be decrypted: the caller has to
+copy it to an item with a new id and hide the old one, which it cannot delete.
 
 **Conflicts.** The flag means that the author of the current version never saw
 one of the versions in the history, however many edits came after it.
@@ -387,7 +412,16 @@ one of the versions in the history, however many edits came after it.
   over a skewed version, and a record that breaks it is `Malformed`, so a client
   rejects it.
 - **What is still missed.** Once 20 newer versions have pushed an unseen edit out
-  of the history, it is gone and the flag no longer reports it.
+  of the history, it is gone and the flag no longer reports it. An edit that
+  arrives when it is already older than a full history is not kept, and is
+  listed in `MergeReport::dropped`, so that the application can tell the user.
+  The same list also holds harmless records: ancestors of kept versions, and
+  versions that were stored once, left the history and are delivered again. The
+  store does not remember those, so it cannot tell the cases apart.
+
+The stored state does not depend on the order of delivery, but **the report
+does**. An old edit that arrives first is `applied`, and nothing is reported when
+later versions push it out.
 
 On the unverified relay path links can be forged, to newer versions or into
 cycles. The search still ends, the result is still the same in any order, and
@@ -409,6 +443,10 @@ Tests: `tests/merge.rs::merge_converges_in_any_order`,
 `tests/merge.rs::a_version_older_than_the_one_it_follows_never_reaches_a_client`,
 `tests/merge.rs::the_relay_merges_versions_that_follow_newer_ones_in_any_order`,
 `tests/merge.rs::an_unseen_edit_pushed_out_of_the_history_is_no_longer_reported`,
+`tests/merge.rs::an_edit_older_than_the_whole_history_is_reported_as_dropped`,
+`tests/merge.rs::a_version_delivered_again_after_leaving_the_history_is_dropped_too`,
+`tests/merge.rs::the_relay_refuses_a_merged_list_over_the_cap`,
+`tests/merge.rs::an_item_at_the_maximum_timestamp_can_only_be_copied`,
 `tests/merge.rs::late_arrival_of_the_missing_version_clears_the_conflict`,
 `tests/merge.rs::history_cap_is_twenty`,
 `tests/merge.rs::same_hlc_different_content_converges`,
@@ -464,7 +502,7 @@ applies a batch until nothing more applies, so order does not matter.
 
 | Limit | Value | Beyond it |
 |---|---|---|
-| Stored operations | 4096 | the list becomes `Compromised` |
+| Stored operations | 4096 | `add` is refused and the list stays usable; `revoke`, `rotate_root` and `insert` store one more, and the list becomes `Compromised` |
 | Members, and revoked ids, per snapshot | 1024 each | `RotateRoot` is refused; start a new list |
 | Device name | 64 characters | refused |
 
@@ -497,6 +535,7 @@ Tests: `tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
 `tests/devices.rs::revocations_survive_every_rotation_of_a_long_chain`,
 `tests/devices.rs::device_list_over_the_real_limit_is_compromised`,
 `src/devices.rs::the_limits_have_their_documented_values`,
+`src/devices.rs::the_helpers_at_the_limit_never_freeze_a_revocation`,
 `src/devices.rs::the_checks_run_in_order_account_list_chain_signature_format`,
 `tests/devices.rs::insertion_order_irrelevant`,
 `tests/devices.rs::changing_the_master_password_rotates_the_root`,
@@ -616,6 +655,53 @@ Tests: `src/account.rs::code_known_answers`,
 `tests/account.rs::change_password_keeps_recovery_key_valid`,
 `tests/account.rs::rotate_clears_recovery_key`,
 `tests/devices.rs::recovery_starts_a_new_device_list`.
+
+## Sanctum v1 import (read only)
+
+`import_sanctum_v1` decrypts an export of Sanctum v1. That format was fixed by
+the v1 web client and follows none of the v2 rules above. Nothing is ever written
+in it: the imported items are plaintext in memory, and the caller encrypts them
+as v2 items.
+
+```text
+master    = Argon2id(password, salt, params from the file)            32 bytes
+vault_key = HKDF-SHA-256(master, salt = "sanctum-v1-vault-key", info = "vault")
+key       = AES-256-GCM-open(vault_key, protectedSymmetricKey)        32 bytes
+item      = AES-256-GCM-open(key, encrypted_data)                     JSON
+```
+
+| Element | Value |
+|---|---|
+| Password | its UTF-8 bytes as typed: **no NFC normalization**, as in v1 |
+| Argon2id version | 0x13 |
+| Memory | at most 262144 KiB (256 MiB), at least 8 KiB per lane |
+| Passes | 1 to 12 |
+| Lanes | 1 to 16 |
+| Argon2id salt | 16 to 64 bytes, in hexadecimal |
+| HKDF | SHA-256, salt `sanctum-v1-vault-key`, info `vault` |
+| Cipher | AES-256-GCM with an **empty AAD** |
+| Blob | `iv (12) \|\| ciphertext \|\| tag (16)`, in standard base64 |
+
+The ceilings are four times what v1 used (64 MiB, 3 passes, 4 lanes); beyond them
+the file is refused as `Malformed` before anything is derived. **The v2 floor does
+not apply:** the parameters were chosen when the export was made, and refusing
+weak ones would only lock the user out of their own data. An export is as easy to
+guess offline as its own parameters make it, so it should be deleted after the
+import.
+
+A key that does not open gives `WrongPassword`. An item that does not open is
+skipped with a warning. Because the AAD is empty and the file as a whole is not
+authenticated, whoever could alter the export can remove, repeat or reorder
+items, or put back old ones sealed under the same key, without being noticed.
+They cannot read or forge one.
+
+Tests: `tests/import.rs::sanctum_v1_roundtrip` (a file made by the v1 code),
+`tests/import.rs::sanctum_v1_applies_neither_the_v2_floor_nor_nfc`,
+`src/import/sanctum_v1.rs::four_times_the_v1_defaults_is_the_ceiling`,
+`tests/import.rs::sanctum_v1_hostile_kdf_parameters_are_rejected`,
+`tests/import.rs::sanctum_v1_wrong_password`,
+`tests/import.rs::sanctum_v1_bad_structure`,
+`tests/import.rs::sanctum_v1_damaged_items_are_skipped_with_a_warning`.
 
 ## Breached-password lookup (HIBP)
 
