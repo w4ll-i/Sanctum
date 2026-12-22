@@ -191,7 +191,11 @@
 //!   life of the list (revocations are permanent): past that many, the user
 //!   starts a new genesis. (The attacker who holds a retired root can reach
 //!   this by revoking made-up ids: a nuisance, never a way in.)
-//! - Names are at most [`MAX_NAME_CHARS`] characters (not bytes).
+//! - Names are 1 to [`MAX_NAME_CHARS`] characters (not bytes), without control,
+//!   bidirectional or most invisible characters (the list is in
+//!   [`crate::pairing`], *Device names*). The rule is the same for the author of
+//!   an operation and for its readers, so a list its author accepts is accepted
+//!   everywhere.
 //! - The sync layer bounds what reaches this module: the bytes of one
 //!   operation, and the number of operations of a batch. Checking an operation
 //!   of a root costs about 10 ms, plus about 6 ms per member of a snapshot.
@@ -423,8 +427,59 @@ fn check_format(op: &SignedDeviceOp) -> Result<(), CoreError> {
 
 fn check_member(device: &DevicePublic, name: &str) -> Result<(), CoreError> {
     device.validate()?;
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(CoreError::Malformed("device name is too long".into()));
+    check_name(name)
+}
+
+/// Whether a device name may not contain `c` (see
+/// *Device names* in [`crate::pairing`]): a control character, a bidirectional-text control (U+061C,
+/// U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), an invisible or
+/// zero-width character (U+00AD, U+180E, U+200B, U+2060 to U+2064, U+FEFF,
+/// U+FFF9 to U+FFFB), or a line or paragraph separator (U+2028, U+2029).
+///
+/// U+200C and U+200D (non-joiner and joiner) and the tag characters (U+E0020
+/// to U+E007F) are not on the list: emoji sequences and several scripts need
+/// them.
+fn is_refused_in_name(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Bidirectional-text controls.
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                // Invisible and zero-width characters.
+                | '\u{00AD}'
+                | '\u{180E}'
+                | '\u{200B}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                // Line and paragraph separators.
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
+
+/// A device name: 1 to [`MAX_NAME_CHARS`] characters, none of them refused by
+/// [`is_refused_in_name`]. The one rule for every way a name gets into a list:
+/// pairing, genesis, `add`, and the operations and snapshots that are received.
+pub(crate) fn check_name(name: &str) -> Result<(), CoreError> {
+    let mut chars = 0usize;
+    for c in name.chars() {
+        chars += 1;
+        if chars > MAX_NAME_CHARS {
+            return Err(CoreError::Malformed("device name is too long".into()));
+        }
+        if is_refused_in_name(c) {
+            return Err(CoreError::Malformed(
+                "device name has a control, invisible or direction-changing character".into(),
+            ));
+        }
+    }
+    if chars == 0 {
+        return Err(CoreError::Malformed("device name is empty".into()));
     }
     Ok(())
 }
@@ -552,7 +607,8 @@ impl DeviceList {
     /// # Errors
     ///
     /// [`CoreError::Malformed`] if `first_device` is not a valid key record or
-    /// `name` is longer than [`MAX_NAME_CHARS`] characters.
+    /// `name` is refused (empty, longer than [`MAX_NAME_CHARS`] characters, or
+    /// with a control, bidirectional or invisible character).
     ///
     /// # Panics
     ///
@@ -705,7 +761,7 @@ impl DeviceList {
     /// # Errors
     ///
     /// - [`CoreError::Malformed`] if the operation is for another account or
-    ///   list, a name is longer than [`MAX_NAME_CHARS`] characters, a device
+    ///   list, a name is refused (see *Bounds*), a device
     ///   record or `new_root` is invalid, `new_root` is the signer or a root
     ///   that already led to it (a cycle), a snapshot is over
     ///   [`MAX_SNAPSHOT_ENTRIES`], or the list is already over its limit.
@@ -940,8 +996,8 @@ impl DeviceList {
     /// - [`CoreError::Unauthorized`] if `root` is not the current root (a
     ///   retired root, another identity, or the list is
     ///   [compromised](ListStatus::Compromised)).
-    /// - [`CoreError::Malformed`] for an invalid `device`, a name over
-    ///   [`MAX_NAME_CHARS`] characters, or a list that holds [`MAX_DEVICE_OPS`]
+    /// - [`CoreError::Malformed`] for an invalid `device`, a refused name (see
+    ///   [`genesis`](Self::genesis)), or a list that holds [`MAX_DEVICE_OPS`]
     ///   operations already (adding is refused rather than compromising the
     ///   list: start a new one), and whatever else [`insert`](Self::insert)
     ///   reports.
@@ -1867,5 +1923,58 @@ mod tests {
         assert_eq!(list.status(), ListStatus::Compromised);
         assert_eq!(list.current_root(), None);
         assert!(list.active().is_empty());
+    }
+
+    #[test]
+    fn the_name_check_lists_what_it_refuses() {
+        assert!(check_name("phone").is_ok());
+        assert!(check_name("téléphone de Léa 📱").is_ok());
+        for bad in ["", "a\nb", "a\tb", "\u{0}", "a\u{7f}", "a\u{85}", "a\u{9f}"] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+        // Bidirectional-text controls, invisible and zero-width characters, line and paragraph
+        // separators: each one, at the start, in the middle and at the end.
+        let refused = ['\u{061C}', '\u{200E}', '\u{200F}']
+            .into_iter()
+            .chain('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{00AD}', '\u{180E}', '\u{200B}'])
+            .chain('\u{2060}'..='\u{2064}')
+            .chain(['\u{FEFF}'])
+            .chain('\u{FFF9}'..='\u{FFFB}')
+            .chain(['\u{2028}', '\u{2029}']);
+        for c in refused {
+            for name in [format!("{c}ab"), format!("a{c}b"), format!("ab{c}")] {
+                assert!(check_name(&name).is_err(), "{c:?} in {name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_check_keeps_what_scripts_and_emoji_need() {
+        // The joiner and the non-joiner (family and keycap emoji, Persian, Indic scripts).
+        for name in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} PC", // family
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}", // Persian
+            "\u{0915}\u{094D}\u{200D}\u{0937}",               // Devanagari
+            "a\u{200C}b",
+            "a\u{200D}b",
+        ] {
+            assert!(check_name(name).is_ok(), "{name:?}");
+        }
+        // The tag characters, as in the flag of England (a black flag, tags, a cancel tag).
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert!(check_name(england).is_ok());
+        for c in '\u{E0020}'..='\u{E007F}' {
+            assert!(check_name(&format!("a{c}b")).is_ok(), "{c:?}");
+        }
+        // The neighbours of the refused characters and ranges.
+        for c in [
+            '\u{00AC}', '\u{00AE}', '\u{061B}', '\u{061D}', '\u{180D}', '\u{180F}', '\u{200A}',
+            '\u{2027}', '\u{202F}', '\u{205F}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FF00}',
+            '\u{FFF8}', '\u{FFFC}',
+        ] {
+            assert!(check_name(&format!("a{c}b")).is_ok(), "{c:?}");
+        }
     }
 }

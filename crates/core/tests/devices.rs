@@ -786,6 +786,89 @@ fn the_signer_is_judged_before_the_signature_and_the_format() {
     assert_eq!(list.ops().len(), 1);
 }
 
+/// Names that no list takes: nothing to show, or something that shows as another name.
+const BAD_NAMES: [&str; 6] = [
+    "",
+    "two\nlines",
+    "nul\u{0}",
+    "cod\u{202E}enohp",
+    "iso\u{2066}late",
+    "zero\u{200B}width",
+];
+
+#[test]
+fn bad_names_are_refused_by_every_way_in() {
+    for bad in BAD_NAMES {
+        let refused = |result: Result<(), CoreError>, what: &str| {
+            assert!(
+                matches!(result, Err(CoreError::Malformed(_))),
+                "{what} {bad:?}: {result:?}"
+            );
+        };
+        refused(
+            DeviceList::genesis(
+                &dev(ROOT0).identity,
+                ACCOUNT,
+                dev(G).public.clone(),
+                bad,
+                at(1),
+            )
+            .map(|_| ()),
+            "genesis",
+        );
+        let (mut list, first) = genesis();
+        refused(
+            list.add(&dev(ROOT0).identity, dev(B).public.clone(), bad, at(2))
+                .map(|_| ()),
+            "add",
+        );
+        refused(list.insert(add(ROOT0, B, bad, 3)).map(|_| ()), "insert");
+        refused(
+            list.insert(rotate(ROOT0, ROOT1, &[(G, "genesis"), (B, bad)], &[], 4))
+                .map(|_| ()),
+            "snapshot",
+        );
+        assert_eq!(list.ops(), std::slice::from_ref(&first));
+
+        // A reader of the whole list leaves out what its author could not have added.
+        let read = DeviceList::from_ops(
+            ACCOUNT,
+            LIST,
+            dev(ROOT0).public.clone(),
+            vec![first, add(ROOT0, B, bad, 3)],
+        );
+        assert_eq!(read.ops().len(), 1, "{bad:?}");
+        assert_eq!(names(&read).len(), 1);
+    }
+}
+
+#[test]
+fn a_list_its_author_accepts_is_accepted_by_every_reader() {
+    // One rule on both sides: whatever `add` takes, `insert` and `from_ops` take too.
+    let longest = "\u{1F4F1}".repeat(MAX_NAME_CHARS);
+    let (mut list, _) = genesis();
+    for (n, name) in [(B, longest.as_str()), (C, "PC de L\u{e9}a"), (D, " ")] {
+        list.add(
+            &dev(ROOT0).identity,
+            dev(n).public.clone(),
+            name,
+            at(2 + n as u64),
+        )
+        .unwrap();
+    }
+    list.rotate_root(&dev(ROOT0).identity, &dev(ROOT1).identity, at(100))
+        .unwrap();
+    let read = DeviceList::from_ops(
+        ACCOUNT,
+        list.list_id(),
+        dev(ROOT0).public.clone(),
+        list.ops().to_vec(),
+    );
+    assert_eq!(read.ops(), list.ops());
+    assert_eq!(names(&read), names(&list));
+    assert_eq!(names(&read).len(), 4);
+}
+
 #[test]
 fn names_are_limited_in_characters_not_bytes() {
     let (mut list, _) = genesis();

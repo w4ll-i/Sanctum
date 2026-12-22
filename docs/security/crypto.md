@@ -566,7 +566,7 @@ applies a batch until nothing more applies, so order does not matter.
 |---|---|---|
 | Stored operations | 4096 | `add` is refused and the list stays usable; `revoke`, `rotate_root` and `insert` store one more, and the list becomes `Compromised` |
 | Members, and revoked ids, per snapshot | 1024 each | `RotateRoot` is refused; start a new list |
-| Device name | 64 characters | refused |
+| Device name | 1 to 64 characters, with the characters that [pairing](#pairing) refuses excluded | refused, by the author (`genesis`, `add`) and by every reader |
 
 Revoked ids accumulate for the life of a list. The core does not limit the
 byte size of an operation or of a batch: the sync layer has to.
@@ -588,7 +588,9 @@ The core enforces neither: the application and the server have to. After a
 theft: revoke, call `change_password_and_rotate_key`, rotate the root with the
 roots of the old and the new password, and re-encrypt the items.
 
-Tests: `tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
+Tests: `tests/devices.rs::bad_names_are_refused_by_every_way_in`,
+`tests/devices.rs::a_list_its_author_accepts_is_accepted_by_every_reader`,
+`tests/devices.rs::op_signed_by_device_key_is_unauthorized`,
 `tests/devices.rs::hlc_decides_nothing_about_authority`,
 `tests/devices.rs::operations_of_another_list_are_refused`,
 `tests/devices.rs::forked_root_marks_compromised`,
@@ -672,7 +674,7 @@ bundle.
 
 The joiner's device name is 1 to 64 characters. Control characters,
 bidirectional controls, most invisible characters and line separators are
-refused.
+refused. The device list applies the same rule to every name.
 
 Each state is consumed by its next step, so an offer is used once, even by a
 request that fails. A mistyped password on the joiner also ends the pairing.
@@ -705,6 +707,7 @@ Tests: `tests/pairing.rs::full_pairing_happy_path`,
 `tests/pairing.rs::expired_offer_rejected`,
 `tests/pairing.rs::renamed_joiner_detected`,
 `tests/pairing.rs::bad_names_are_refused_on_both_sides`,
+`src/devices.rs::the_name_check_lists_what_it_refuses`,
 `tests/pairing.rs::the_sas_is_the_documented_one_for_many_sessions`,
 `tests/pairing.rs::a_welcome_in_the_documented_format_is_accepted`,
 `tests/pairing.rs::a_wrong_password_is_wrong_password`,

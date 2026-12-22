@@ -211,8 +211,9 @@
 //!
 //! # Device names
 //!
-//! The name the joiner gives is at most [`MAX_NAME_CHARS`] characters, not empty,
-//! and has none of the characters that make a name look like something else
+//! The name the joiner gives is at most
+//! [`MAX_NAME_CHARS`](crate::devices::MAX_NAME_CHARS) characters, not empty, and
+//! has none of the characters that make a name look like something else
 //! than it is (the user compares it on two screens, and it ends up in the device
 //! list): otherwise [`CoreError::Malformed`], on both sides. Refused:
 //!
@@ -253,7 +254,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::{check_same_account, devlist_root, unlock, AccountBundle, UnlockedAccount};
 use crate::aead::{open, seal};
-use crate::devices::{DeviceList, SignedDeviceOp, MAX_NAME_CHARS};
+use crate::devices::{check_name, DeviceList, SignedDeviceOp};
 use crate::identity::{
     hybrid_encapsulate, DeviceId, DeviceIdentity, DevicePublic, HybridCiphertext, HybridSignature,
 };
@@ -1039,7 +1040,7 @@ fn sas_code(k: &SecretKey32) -> String {
 }
 
 /// The device name as it is hashed and MACed: its length in bytes (four
-/// big-endian bytes), then the bytes. (Names are at most [`MAX_NAME_CHARS`]
+/// big-endian bytes), then the bytes. (Names are at most `MAX_NAME_CHARS`
 /// characters, long before the length could overflow.)
 fn name_field(name: &str) -> Vec<u8> {
     let len = u32::try_from(name.len()).unwrap_or(u32::MAX);
@@ -1110,59 +1111,6 @@ fn check_not_expired(expires_ms: u64, now_ms: u64) -> Result<(), CoreError> {
     }
 }
 
-/// Whether a device name may not contain `c` (see the module documentation,
-/// *Device names*): a control character, a bidirectional-text control (U+061C,
-/// U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), an invisible or
-/// zero-width character (U+00AD, U+180E, U+200B, U+2060 to U+2064, U+FEFF,
-/// U+FFF9 to U+FFFB), or a line or paragraph separator (U+2028, U+2029).
-///
-/// U+200C and U+200D (non-joiner and joiner) and the tag characters (U+E0020
-/// to U+E007F) are not on the list: emoji sequences and several scripts need
-/// them.
-fn is_refused_in_name(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            // Bidirectional-text controls.
-            '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                // Invisible and zero-width characters.
-                | '\u{00AD}'
-                | '\u{180E}'
-                | '\u{200B}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                // Line and paragraph separators.
-                | '\u{2028}'
-                | '\u{2029}'
-        )
-}
-
-/// A device name: 1 to [`MAX_NAME_CHARS`] characters, none of them refused by
-/// [`is_refused_in_name`].
-fn check_name(name: &str) -> Result<(), CoreError> {
-    let mut chars = 0usize;
-    for c in name.chars() {
-        chars += 1;
-        if chars > MAX_NAME_CHARS {
-            return Err(malformed("device name is too long"));
-        }
-        if is_refused_in_name(c) {
-            return Err(malformed(
-                "device name has a control, invisible or direction-changing character",
-            ));
-        }
-    }
-    if chars == 0 {
-        return Err(malformed("device name is empty"));
-    }
-    Ok(())
-}
-
 fn malformed(what: &str) -> CoreError {
     CoreError::Malformed(what.into())
 }
@@ -1210,58 +1158,5 @@ mod tests {
         assert_eq!(name_field("ab"), vec![0, 0, 0, 2, b'a', b'b']);
         // Bytes, not characters.
         assert_eq!(name_field("é"), vec![0, 0, 0, 2, 0xC3, 0xA9]);
-    }
-
-    #[test]
-    fn the_name_check_lists_what_it_refuses() {
-        assert!(check_name("phone").is_ok());
-        assert!(check_name("téléphone de Léa 📱").is_ok());
-        for bad in ["", "a\nb", "a\tb", "\u{0}", "a\u{7f}", "a\u{85}", "a\u{9f}"] {
-            assert!(check_name(bad).is_err(), "{bad:?}");
-        }
-        // Bidirectional-text controls, invisible and zero-width characters, line and paragraph
-        // separators: each one, at the start, in the middle and at the end.
-        let refused = ['\u{061C}', '\u{200E}', '\u{200F}']
-            .into_iter()
-            .chain('\u{202A}'..='\u{202E}')
-            .chain('\u{2066}'..='\u{2069}')
-            .chain(['\u{00AD}', '\u{180E}', '\u{200B}'])
-            .chain('\u{2060}'..='\u{2064}')
-            .chain(['\u{FEFF}'])
-            .chain('\u{FFF9}'..='\u{FFFB}')
-            .chain(['\u{2028}', '\u{2029}']);
-        for c in refused {
-            for name in [format!("{c}ab"), format!("a{c}b"), format!("ab{c}")] {
-                assert!(check_name(&name).is_err(), "{c:?} in {name:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_name_check_keeps_what_scripts_and_emoji_need() {
-        // The joiner and the non-joiner (family and keycap emoji, Persian, Indic scripts).
-        for name in [
-            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} PC", // family
-            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}", // Persian
-            "\u{0915}\u{094D}\u{200D}\u{0937}",               // Devanagari
-            "a\u{200C}b",
-            "a\u{200D}b",
-        ] {
-            assert!(check_name(name).is_ok(), "{name:?}");
-        }
-        // The tag characters, as in the flag of England (a black flag, tags, a cancel tag).
-        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
-        assert!(check_name(england).is_ok());
-        for c in '\u{E0020}'..='\u{E007F}' {
-            assert!(check_name(&format!("a{c}b")).is_ok(), "{c:?}");
-        }
-        // The neighbours of the refused characters and ranges.
-        for c in [
-            '\u{00AC}', '\u{00AE}', '\u{061B}', '\u{061D}', '\u{180D}', '\u{180F}', '\u{200A}',
-            '\u{2027}', '\u{202F}', '\u{205F}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FF00}',
-            '\u{FFF8}', '\u{FFFC}',
-        ] {
-            assert!(check_name(&format!("a{c}b")).is_ok(), "{c:?}");
-        }
     }
 }
