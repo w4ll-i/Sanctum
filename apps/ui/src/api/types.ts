@@ -78,6 +78,9 @@ export interface Api {
   set_settings(settings: Settings): Promise<void>;
   activity(): Promise<void>;
   open_uri(uri: string): Promise<void>;
+  unsaved(unsaved: boolean): Promise<void>;
+  quit(): Promise<void>;
+  on_quit_requested(handler: () => void): () => void;
   on_locked(handler: () => void): () => void;
   on_breach_progress(handler: (p: { done: number; total: number }) => void): () => void;
 }

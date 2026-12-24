@@ -166,7 +166,7 @@ export function ImportDialog({ onClose, onDone }: { onClose(): void; onDone(): P
       <div className="row">
         {preview
           ? <button className="btn primary" disabled={busy || preview.items + preview.folders === 0} onClick={() => void run(async () => {
-              const n = await api.import_commit();
+              const n = await api.import_commit().catch((e) => { setPreview(null); throw e; }); // Rust has dropped it
               await onDone();
               toast(t.imported(n));
               if (format === "sanctum_backup") onClose(); else setDone(true);

@@ -44,7 +44,8 @@ apps/ui          React interface; talks to an `Api` interface, with an in-memory
 - **Secrets and the page:** lists carry no secrets. An item is sent whole only when it is opened. The page
   has a strict CSP (no network, no remote code); every request goes through a named command.
 - **Clipboard:** written by Rust, excluded from the Windows clipboard history and cloud, cleared after 30 s
-  (setting) if it still holds our text, and at lock or exit.
+  (setting) if it still holds our text, and at lock or exit. Copying
+  a selection takes the same path.
 - **Auto-lock** is timed in Rust: 10 minutes by default. Locking drops the keys and the summaries.
 - **Network:** one host only, `api.pwnedpasswords.com`, for the breach check: 5 characters of a hash. The
   user starts it from the health page; a setting disables it.
@@ -110,10 +111,13 @@ get_settings(): Settings
 set_settings(settings)
 activity()                                     // resets the auto-lock timer
 open_uri(uri)                                  // http and https only, in the default browser
+unsaved(unsaved)                               // whether closing would lose changes
+quit()                                         // the answer to "quit-requested"
 ```
 
 Import formats: `bitwarden_json`, `bitwarden_csv`, `chrome_csv`, `firefox_csv`, `onepassword_csv`,
 `keepass_xml`, `keepass_csv`, `sanctum_v1` (password), `sanctum_backup` (password if encrypted).
+Event `quit-requested`: the window is closing with unsaved changes; the interface asks, then calls `quit`.
 Event `locked`: the interface drops everything it holds and shows the unlock screen.
 
 ## Backup format

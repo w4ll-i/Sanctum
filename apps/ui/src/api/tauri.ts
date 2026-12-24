@@ -49,6 +49,9 @@ export const api: Api = {
   set_settings: (settings) => call("set_settings", { settings }),
   activity: () => call("activity"),
   open_uri: (uri) => call("open_uri", { uri }),
+  unsaved: (unsaved) => call("unsaved", { unsaved }),
+  quit: () => call("quit"),
+  on_quit_requested: (handler) => on("quit-requested", handler),
   on_locked: (handler) => on("locked", handler),
   on_breach_progress: (handler) => on("breach-progress", handler),
 };

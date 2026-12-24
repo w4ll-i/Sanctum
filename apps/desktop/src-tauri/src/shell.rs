@@ -2,10 +2,11 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use sanctum_app::{App as Vault, Language, Options, Settings};
+use sanctum_app::{App as Vault, Language, Options, Settings, State as VaultState};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -24,6 +25,9 @@ const TRAY: &str = "main";
 pub struct State {
     pub vault: Mutex<Vault>,
     pub clipboard: Mutex<Clipboard>,
+    /// The page holds changes that closing would lose. Set by the page; taken
+    /// back when it is asked, so that insisting always closes.
+    pub unsaved: AtomicBool,
 }
 
 /// A panic elsewhere must not make the vault impossible to lock.
@@ -34,6 +38,10 @@ pub fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl State {
     pub fn vault(&self) -> MutexGuard<'_, Vault> {
         hold(&self.vault)
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        matches!(self.vault().status().state, VaultState::Unlocked)
     }
 }
 
@@ -67,6 +75,7 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.manage(State {
         vault: Mutex::new(vault),
         clipboard: Mutex::default(),
+        unsaved: AtomicBool::new(false),
     });
 
     WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -77,6 +86,8 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         // Nothing typed here may be remembered by the browser engine.
         .incognito(true)
         .general_autofill_enabled(false)
+        // No reload, print or search: a reload would lose what is being typed.
+        .browser_accelerator_keys(false)
         // Lets the page have its own drag and drop (items to folders).
         .disable_drag_drop_handler()
         .on_navigation(is_ours)
@@ -90,7 +101,7 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show(app),
             "lock" => lock(app),
-            "quit" => app.exit(0),
+            "quit" => quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -141,13 +152,35 @@ pub fn show(app: &AppHandle) {
 
 pub fn lock(app: &AppHandle) {
     if let Some(state) = app.try_state::<State>() {
+        let was_unlocked = state.is_unlocked();
         state.vault().lock();
-        after_lock(app);
+        if was_unlocked {
+            after_lock(app);
+        }
     }
 }
 
+/// Quits, unless the page must first ask what to do with unsaved changes.
+fn quit(app: &AppHandle) {
+    if !asks_first(app) {
+        app.exit(0);
+    }
+}
+
+fn asks_first(app: &AppHandle) -> bool {
+    let unsaved = app
+        .try_state::<State>()
+        .is_some_and(|s| s.unsaved.swap(false, Ordering::SeqCst));
+    if unsaved {
+        show(app);
+    }
+    unsaved && app.emit("quit-requested", ()).is_ok()
+}
+
 fn after_lock(app: &AppHandle) {
-    hold(&app.state::<State>().clipboard).clear();
+    let state = app.state::<State>();
+    state.unsaved.store(false, Ordering::SeqCst);
+    hold(&state.clipboard).clear();
     // Fails only if the page is gone, and then there is nothing to clear.
     let _ = app.emit("locked", ());
 }
@@ -206,6 +239,8 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         if state.is_some_and(|s| s.vault().get_settings().close_to_tray) {
             api.prevent_close();
             let _ = window.hide();
+        } else if asks_first(window.app_handle()) {
+            api.prevent_close();
         }
     }
 }
@@ -213,6 +248,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Exit = event {
         lock(app);
+        if let Some(state) = app.try_state::<State>() {
+            hold(&state.clipboard).clear_before_exit();
+        }
     }
 }
 

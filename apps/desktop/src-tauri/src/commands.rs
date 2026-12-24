@@ -3,11 +3,12 @@
 //! All of them run outside the main thread, so that the window stays alive.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use sanctum_app::{
     App as Vault, AppError, BreachReport, ExportMode, Health, ImportFormat, ImportPreview, Item,
-    PassphraseOptions, PasswordOptions, Settings, State as VaultState, Status, Summary, TotpCode,
+    PassphraseOptions, PasswordOptions, Settings, Status, Summary, TotpCode,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State as Managed, Url};
@@ -229,9 +230,10 @@ fn dialog(app: &AppHandle) -> FileDialogBuilder<tauri::Wry> {
 
 /// The vault may have locked itself while a dialog was open.
 fn still_unlocked(state: &State) -> Result<()> {
-    match state.vault().status().state {
-        VaultState::Unlocked => Ok(()),
-        _ => Err(AppError::Locked),
+    if state.is_unlocked() {
+        Ok(())
+    } else {
+        Err(AppError::Locked)
     }
 }
 
@@ -300,12 +302,9 @@ pub async fn export_vault(
     let password = Zeroizing::new(password);
     let export_password = export_password.map(Zeroizing::new);
     slow(app, move |app, state| {
-        // First, so that a wrong password is known before choosing a file.
-        let export_password = export_password.as_ref().map(|p| p.as_str());
-        let export = job!(
-            &state.vault,
-            export_vault_job(mode, &password, export_password)
-        )?;
+        // First, so that a wrong password is known before choosing a file. The
+        // vault is decrypted only after, not while the dialog waits.
+        job!(&state.vault, check_password_job(&password))?;
         let french = is_french(&state.vault().get_settings());
         let name = match (french, mode) {
             (true, ExportMode::Encrypted) => "sauvegarde-sanctum.json",
@@ -320,7 +319,11 @@ pub async fn export_vault(
         else {
             return Ok(None);
         };
-        still_unlocked(state)?;
+        let export_password = export_password.as_ref().map(|p| p.as_str());
+        let export = job!(
+            &state.vault,
+            export_vault_job(mode, &password, export_password)
+        )?;
         files::write(&path(chosen)?, &export.data)
             .map_err(|_| AppError::Io("The file cannot be written.".into()))?;
         Ok(Some(Exported {
@@ -334,16 +337,14 @@ pub async fn export_vault(
 #[tauri::command(async)]
 pub fn copy_text(state: Managed<'_, State>, text: String) -> Result<()> {
     let text = Zeroizing::new(text);
-    let seconds = {
-        let vault = state.vault();
-        if !matches!(vault.status().state, VaultState::Unlocked) {
-            return Err(AppError::Locked);
-        }
-        vault.get_settings().clipboard_seconds
-    };
-    hold(&state.clipboard)
+    still_unlocked(&state)?;
+    let seconds = state.vault().get_settings().clipboard_seconds;
+    let mut clipboard = hold(&state.clipboard);
+    clipboard
         .copy(text, seconds)
-        .map_err(|_| AppError::Internal("The clipboard is not available.".into()))
+        .map_err(|_| AppError::Internal("The clipboard is not available.".into()))?;
+    // A lock in between has already cleared the clipboard: do it again.
+    still_unlocked(&state).inspect_err(|_| clipboard.clear())
 }
 
 #[tauri::command(async)]
@@ -375,6 +376,18 @@ pub fn open_uri(uri: String) -> Result<()> {
         .ok_or_else(|| AppError::Invalid("Only web addresses can be opened.".into()))?;
     tauri_plugin_opener::open_url(url.as_str(), None::<&str>)
         .map_err(|_| AppError::Internal("The browser did not open.".into()))
+}
+
+/// The page has, or no longer has, changes that closing would lose.
+#[tauri::command(async)]
+pub fn unsaved(state: Managed<'_, State>, unsaved: bool) {
+    state.unsaved.store(unsaved, Ordering::SeqCst);
+}
+
+/// The answer to the event `quit-requested`.
+#[tauri::command(async)]
+pub fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 #[cfg(test)]

@@ -15,22 +15,32 @@ function Lines({ ids, byId, note, onOpen }: { ids: string[]; byId: Map<string, S
   );
 }
 
-export function HealthPage({ items, onOpen }: { items: Summary[]; onOpen(id: string): void }) {
+interface BreachCheck { result: Breaches | null; progress: { done: number; total: number } | null; start(): Promise<void> }
+
+/** Lives as long as the vault is open, so that leaving the page neither stops the check nor loses its result. */
+export function useBreachCheck(): BreachCheck {
+  const { api, fail } = useApp();
+  const [result, setResult] = useState<Breaches | null>(null);
+  const [progress, setProgress] = useState<BreachCheck["progress"]>(null);
+  useEffect(() => api.on_breach_progress((p) => setProgress((old) => old && p)), [api]);
+  const start = async () => {
+    if (progress) return;
+    setProgress({ done: 0, total: 0 });
+    setResult(null);
+    try { setResult(await api.check_breaches()); } catch (e) { fail(e); } finally { setProgress(null); }
+  };
+  return { result, progress, start };
+}
+
+export function HealthPage({ items, check, onOpen }: { items: Summary[]; check: BreachCheck; onOpen(id: string): void }) {
   const t = useT();
   const { api, settings, fail } = useApp();
   const [health, setHealth] = useState<Health | null>(null);
-  const [breaches, setBreaches] = useState<Breaches | null>(null);
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const { result: breaches, progress } = check;
   const byId = new Map(items.map((i) => [i.id, i]));
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { api.health().then(setHealth, fail); }, [api, items]);
-  useEffect(() => api.on_breach_progress((p) => setProgress((old) => old && p)), [api]);
-  const check = async () => {
-    setProgress({ done: 0, total: 0 });
-    setBreaches(null);
-    try { setBreaches(await api.check_breaches()); } catch (e) { fail(e); } finally { setProgress(null); }
-  };
   const good = health && !health.weak.length && !health.reused.length && !health.old.length;
 
   return (
@@ -43,7 +53,7 @@ export function HealthPage({ items, onOpen }: { items: Summary[]; onOpen(id: str
         {breaches && breaches.failed > 0 && <p className="error">{t.breachFailed(breaches.failed)}</p>}
         <p className="small quiet">{settings.breach_check ? t.breachIntro : t.breachOff}</p>
         {progress ? <div className="stack" style={{ gap: 6 }}><progress value={progress.total ? progress.done : undefined} max={progress.total || 1} /><span className="small quiet">{t.checking(progress.done, progress.total)}</span></div>
-          : settings.breach_check && <div><button className="btn primary" onClick={() => void check()}>{t.breachCheck}</button></div>}
+          : settings.breach_check && <div><button className="btn primary" onClick={() => void check.start()}>{t.breachCheck}</button></div>}
       </section>
       {good && <section className="section"><p>{t.healthGood}</p></section>}
       {health && health.weak.length > 0 && <section className="section"><h2>{t.weak}</h2><Lines ids={health.weak} byId={byId} onOpen={onOpen} /></section>}

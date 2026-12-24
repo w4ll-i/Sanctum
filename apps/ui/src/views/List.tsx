@@ -7,9 +7,9 @@ import { DRAG, Menu } from "./Sidebar";
 
 const ROW = 56;
 
-export function List({ items, title, query, selected, searchRef, onQuery, onSelect, onOpen, onNew, empty, notice }: {
+export function List({ items, title, query, selected, searchRef, onQuery, onSelect, onOpen, onNew, empty, notice, onNoticeRead }: {
   items: Summary[]; title: string; query: string; selected: string | null; searchRef: RefObject<HTMLInputElement | null>;
-  onQuery(q: string): void; onSelect(id: string): void; onOpen(id: string): void; onNew(type: ItemType): void; empty: React.ReactNode; notice?: string;
+  onQuery(q: string): void; onSelect(id: string): void; onOpen(id: string): void; onNew(type: ItemType): void; empty: React.ReactNode; notice?: string; onNoticeRead?(): void;
 }) {
   const t = useT();
   const box = useRef<HTMLDivElement>(null);
@@ -61,7 +61,7 @@ export function List({ items, title, query, selected, searchRef, onQuery, onSele
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "nowrap" }}>
           <h2 className="ellipsis">{title}</h2><span className="small quiet" style={{ flex: "none" }}>{t.items(items.length)}</span>
         </div>
-        {notice && <p className="notice warn" role="alert">{notice}</p>}
+        {notice && <div className="notice warn" role="alert">{notice} <button className="link" onClick={onNoticeRead}>{t.close}</button></div>}
       </header>
       <div className="rows" ref={box} role="listbox" tabIndex={0} aria-label={title} aria-activedescendant={index >= 0 ? `row-${selected}` : undefined}
         onScroll={(e) => setTop(e.currentTarget.scrollTop)} onKeyDown={keys}>

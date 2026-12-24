@@ -40,6 +40,8 @@
     "allow-get-settings",
     "allow-set-settings",
     "allow-activity",
-    "allow-open-uri"
+    "allow-open-uri",
+    "allow-unsaved",
+    "allow-quit"
   ]
 }

@@ -33,6 +33,8 @@ const COMMANDS: &[&str] = &[
     "set_settings",
     "activity",
     "open_uri",
+    "unsaved",
+    "quit",
 ];
 
 fn main() {

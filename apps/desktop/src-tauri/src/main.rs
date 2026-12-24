@@ -53,6 +53,8 @@ fn main() {
             commands::set_settings,
             commands::activity,
             commands::open_uri,
+            commands::unsaved,
+            commands::quit,
         ])
         .setup(shell::setup)
         .on_window_event(shell::on_window_event)

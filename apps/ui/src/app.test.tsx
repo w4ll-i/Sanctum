@@ -205,6 +205,83 @@ describe("vault", () => {
   });
 });
 
+describe("review findings", () => {
+  const edit = async () => { await user.click(screen.getByRole("button", { name: "Edit" })); await user.type(screen.getByLabelText("Username"), "x"); };
+  const saveAndList = async (api: Api) => { await user.click(screen.getByRole("button", { name: "Save" })); await screen.findByText("Saved"); return api.list(); };
+  const find = (list: Summary[], name: string) => list.find((i) => i.name === name)!;
+
+  it("keeps a star given just before an edit", async () => {
+    const api = await unlocked();
+    await openItem(/Router/);
+    await user.click(screen.getByRole("button", { name: "Add to favorites" }));
+    await screen.findByRole("button", { name: "Remove from favorites" });
+    await edit();
+    expect(find(await saveAndList(api), "Router").favorite).toBe(true);
+  });
+
+  it("puts an item back at the root when its folder disappears during the edit", async () => {
+    const api = await unlocked();
+    await openItem(/Everyday card/);
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Brand"), "x");
+    await user.click(screen.getByRole("button", { name: "Folder actions Bank" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete folder" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete folder" }));
+    await screen.findByText("Moved to trash");
+    expect(find(await saveAndList(api), "Everyday card").folder_id).toBeNull();
+  });
+
+  it("asks before quitting with unsaved changes, and tells Rust again if the answer is no", async () => {
+    let ask = () => {};
+    const quit = vi.fn(async () => {}), unsaved = vi.fn(async () => {});
+    await unlocked({ quit, unsaved, on_quit_requested: (h) => { ask = h; return () => {}; } });
+    await openItem(/Router/);
+    await edit();
+    expect(unsaved).toHaveBeenLastCalledWith(true);
+    ask();
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(quit).not.toHaveBeenCalled();
+    expect(unsaved).toHaveBeenCalledTimes(2);
+    ask();
+    await user.click(await screen.findByRole("button", { name: "Discard" }));
+    expect(quit).toHaveBeenCalled();
+  });
+
+  it("sends a copied selection through Rust, never to the browser's clipboard", async () => {
+    const copy_text = vi.fn(async () => {});
+    await unlocked({ copy_text });
+    const page = await openItem(/Router/);
+    document.getSelection()!.selectAllChildren(within(page).getByText("http://192.168.1.1"));
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    document.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(copy_text).toHaveBeenCalledWith("http://192.168.1.1");
+  });
+
+  it("does not save the item when Enter is pressed in the generator", async () => {
+    const save_item = vi.fn();
+    await unlocked({ save_item });
+    await openItem(/Router/);
+    await edit();
+    await user.click(screen.getByRole("button", { name: "Generate" }));
+    await user.click(screen.getByRole("button", { name: "Words" }));
+    await user.type(screen.getByLabelText("Separator"), "{Enter}");
+    expect(save_item).not.toHaveBeenCalled();
+  });
+
+  it("keeps the breach check running when the page is left", async () => {
+    const check_breaches = vi.fn(async () => { await new Promise((r) => setTimeout(r, 300)); return { found: [], checked: 5, failed: 0 }; });
+    await unlocked({ check_breaches });
+    await user.click(screen.getByRole("button", { name: "Health" }));
+    await user.click(screen.getByRole("button", { name: "Check for breaches" }));
+    await user.click(screen.getByRole("button", { name: "Trash" }));
+    await user.click(screen.getByRole("button", { name: "Health" }));
+    expect(screen.queryByRole("button", { name: "Check for breaches" })).toBeNull();
+    expect(await screen.findByText(/None of your 5/)).toBeTruthy();
+    expect(check_breaches).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("folders", () => {
   const f = (id: string, folder_id: string | null): Summary =>
     ({ id, name: id, folder_id, type: "folder", subtitle: "", favorite: false, icon: null, uri: null, has_totp: false, updated_ms: 0, conflict: false });

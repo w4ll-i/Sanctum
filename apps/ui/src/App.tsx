@@ -75,6 +75,25 @@ export function App({ api }: { api: Api }) {
     };
   }, [api, settings, t, refresh]);
 
+  // Copying a selection also goes through Rust, which keeps it out of the clipboard history and clears it.
+  const copy = useRef(ctx?.copy);
+  copy.current = ctx?.copy;
+  useEffect(() => {
+    const onCopy = (e: ClipboardEvent) => {
+      e.preventDefault();
+      const field = document.activeElement;
+      const typed = field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement;
+      if (typed && field.type === "password") return;
+      const text = typed ? field.value.slice(field.selectionStart ?? 0, field.selectionEnd ?? 0) : String(document.getSelection() ?? "");
+      if (!text) return;
+      void copy.current?.(text, t.selection);
+      if (e.type === "cut" && typed) document.execCommand("delete");
+    };
+    document.addEventListener("copy", onCopy);
+    document.addEventListener("cut", onCopy);
+    return () => { document.removeEventListener("copy", onCopy); document.removeEventListener("cut", onCopy); };
+  }, [t]);
+
   if (fatal) return <div className="empty" role="alert"><p>{fatal}</p></div>;
   if (!status || !ctx) return null;
   return (

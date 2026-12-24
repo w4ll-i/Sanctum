@@ -18,7 +18,11 @@ export function folderTree(folders: Summary[], locale?: string): FolderNode[] {
     return f.folder_id && byId.has(f.folder_id) ? f.folder_id : null;
   };
   const kids = new Map<string | null, Summary[]>();
-  for (const f of folders) { const p = parentOf(f); kids.set(p, [...(kids.get(p) ?? []), f]); }
+  for (const f of folders) {
+    const p = parentOf(f);
+    const list = kids.get(p);
+    if (list) list.push(f); else kids.set(p, [f]);
+  }
   const build = (parent: string | null, depth: number): FolderNode[] =>
     (kids.get(parent) ?? []).sort((a, b) => a.name.localeCompare(b.name, locale))
       .map((folder) => ({ folder, depth, children: build(folder.id, depth + 1) }));

@@ -144,6 +144,9 @@ export function createDemoApi(opts: { state?: "new" | "locked"; password?: strin
     async set_settings(s) { settings = { ...s }; },
     async activity() {},
     async open_uri() {},
+    async unsaved() {},
+    async quit() {},
+    on_quit_requested() { return () => {}; },
     on_locked(h) { lockHandlers.add(h); return () => lockHandlers.delete(h); },
     on_breach_progress(h) { progress.add(h); return () => progress.delete(h); },
   };

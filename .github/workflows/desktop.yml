@@ -77,6 +77,22 @@ jobs:
           cargo clippy --release --locked --all-targets -- -D warnings
           cargo test --release --locked
 
+      - name: Install, start, uninstall
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+          Start-Process $setup -ArgumentList '/S' -Wait
+          $folder = "$env:LOCALAPPDATA/Sanctum"
+          $app = Start-Process "$folder/sanctum.exe" -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "the app stopped: $($app.ExitCode)" }
+          $app.Kill(); $app.WaitForExit()
+          if (-not (Test-Path "$env:APPDATA/Sanctum/vault.lock")) { throw 'no vault folder' }
+          Start-Process "$folder/uninstall.exe" -ArgumentList '/S' -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path "$folder/sanctum.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$folder/sanctum.exe") { throw 'still installed' }
+          if (-not (Test-Path "$env:APPDATA/Sanctum")) { throw 'the uninstaller removed the vault' }
+
       - name: Checksum
         shell: bash
         run: |

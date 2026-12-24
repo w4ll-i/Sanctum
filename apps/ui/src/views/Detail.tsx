@@ -96,7 +96,7 @@ function TotpRow({ id }: { id: string }) {
   const [bad, setBad] = useState(false);
   useEffect(() => {
     let live = true;
-    const load = () => api.totp_code(id).then((c) => live && setTotp(c), (e) => { if (live && e instanceof ApiError && e.code === "invalid") setBad(true); });
+    const load = () => api.totp_code(id).then((c) => live && setTotp(c), (e) => { if (live && e instanceof ApiError && (e.code === "invalid" || e.code === "unsupported")) setBad(true); });
     void load();
     const timer = setInterval(load, 1000);
     return () => { live = false; clearInterval(timer); };

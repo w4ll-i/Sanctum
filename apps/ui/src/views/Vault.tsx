@@ -8,7 +8,7 @@ import { Detail } from "./Detail";
 import { Editor } from "./Editor";
 import { Generator } from "./Generator";
 import { List } from "./List";
-import { HealthPage, TrashPage } from "./Pages";
+import { HealthPage, TrashPage, useBreachCheck } from "./Pages";
 import { ImportDialog, SettingsPage } from "./Settings";
 import { Sidebar, type View } from "./Sidebar";
 
@@ -25,7 +25,15 @@ export function Vault({ status }: { status: Status }) {
   const [folder, setFolder] = useState<{ parent: string | null; edit?: Summary } | null>(null);
   const [deleting, setDeleting] = useState<Summary | null>(null);
   const [importing, setImporting] = useState(false);
+  const [warned, setWarned] = useState(false);
+  const breaches = useBreachCheck();
   const dirty = useRef(false);
+  /** Rust also needs to know: it asks before closing the window. */
+  const setDirty = (value: boolean) => {
+    if (value === dirty.current) return;
+    dirty.current = value;
+    api.unsaved(value).catch(() => {});
+  };
   const search = useRef<HTMLInputElement>(null);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -46,19 +54,20 @@ export function Vault({ status }: { status: Status }) {
       (!inside || (i.folder_id !== null && inside.has(i.folder_id))) && (!query.trim() || matches(i, query.trim())));
   }, [items, tree, view, query]);
 
+  const current = selected ? byId.get(selected) : undefined;
   // The opened item is fetched whole, and forgotten as soon as another is chosen.
   useEffect(() => {
-    setItem(null);
+    setItem((old) => (old?.id === selected ? old : null));
     if (!selected) return;
     let live = true;
     api.get_item(selected).then((i) => live && setItem(i), (e) => { if (live) { setSelected(null); fail(e); } });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, selected, byId.get(selected ?? "")?.updated_ms]);
+  }, [api, selected, current?.updated_ms, current?.favorite, current?.folder_id]);
 
   /** Runs `next`, after asking if unsaved changes would be lost. */
   const guard = (next: () => void) => {
-    const leave = () => { dirty.current = false; setDraft(null); next(); };
+    const leave = () => { setDirty(false); setDraft(null); next(); };
     if (draft && dirty.current) setLeaving(() => leave); else leave();
   };
   const select = (id: string) => { if (id !== selected || draft) guard(() => setSelected(id)); };
@@ -69,13 +78,17 @@ export function Vault({ status }: { status: Status }) {
     setSelected(null);
     setDraft({ ...blankItem(type, view.kind === "folder" ? view.id : null), favorite: view.kind === "favorites" });
   });
-  const edit = () => { if (item && item.kind.type !== "passkey") { dirty.current = false; setDraft(item); } };
+  const edit = () => { if (item && item.kind.type !== "passkey") { setDirty(false); setDraft(item); } };
   // Never waits for an answer: someone who locks wants it locked, unsaved changes included.
   const lock = () => void api.lock().catch(fail);
 
   const save = async (next: Item) => {
-    const saved = await api.save_item(next);
-    dirty.current = false;
+    // The list may have changed while the form was open: a star, a move, a deleted folder.
+    const now = byId.get(next.id);
+    const folder_id = now && next.folder_id === draft?.folder_id ? now.folder_id : next.folder_id;
+    const saved = await api.save_item({
+      ...next, favorite: now?.favorite ?? next.favorite, folder_id: folder_id && byId.has(folder_id) ? folder_id : null });
+    setDirty(false);
     await reload();
     setItem(saved);
     setDraft(null);
@@ -93,6 +106,13 @@ export function Vault({ status }: { status: Status }) {
   };
   const favorite = async (s: Summary) => { try { await api.set_favorite(s.id, !s.favorite); await reload(); } catch (e) { fail(e); } };
   const move = async (id: string, to: string | null) => { try { await api.move_items([id], to); await reload(); } catch (e) { fail(e); } };
+
+  const quitting = useRef(() => {});
+  quitting.current = () => {
+    if (draft && dirty.current) setLeaving(() => () => { setDirty(false); void api.quit(); });
+    else void api.quit();
+  };
+  useEffect(() => api.on_quit_requested(() => quitting.current()), [api]);
 
   const keys = useRef<(e: KeyboardEvent) => void>(() => {});
   keys.current = (e) => {
@@ -116,7 +136,7 @@ export function Vault({ status }: { status: Status }) {
   }, []);
 
   if (!all) return null;
-  const summary = selected ? byId.get(selected) : undefined;
+  const summary = current;
   const wide = view.kind === "trash" || view.kind === "health" || view.kind === "generator" || view.kind === "settings";
   const title = view.kind === "folder" ? (byId.get(view.id)?.name ?? "") : view.kind === "type" ? t.typesPlural[view.type] : view.kind === "favorites" ? t.favorites : t.all;
 
@@ -126,7 +146,7 @@ export function Vault({ status }: { status: Status }) {
         onDelete={setDeleting} onDrop={(id, to) => void move(id, to)} onLock={lock} />
       {wide ? (
         <main className="detail">
-          {view.kind === "health" && <HealthPage items={items} onOpen={open} />}
+          {view.kind === "health" && <HealthPage items={items} check={breaches} onOpen={open} />}
           {view.kind === "trash" && <TrashPage onChanged={reload} />}
           {view.kind === "generator" && <div className="page"><h1 style={{ marginBottom: 24 }}>{t.generator}</h1><Generator /></div>}
           {view.kind === "settings" && <SettingsPage status={status} onImport={() => setImporting(true)} />}
@@ -134,16 +154,16 @@ export function Vault({ status }: { status: Status }) {
       ) : <>
         <List items={shown} title={title} query={query} selected={selected} searchRef={search} onQuery={setQuery} onSelect={select}
           onOpen={(id) => { if (id === selected) edit(); else select(id); }} onNew={create}
-          notice={status.unreadable > 0 ? t.unreadable(status.unreadable) : undefined}
+          notice={status.unreadable > 0 && !warned ? t.unreadable(status.unreadable) : undefined} onNoticeRead={() => setWarned(true)}
           empty={<div className="empty">{query.trim() ? <p>{t.noResults(query.trim())}</p> : items.length ? <p>{t.emptyFolder}</p>
             : <><h2>{t.emptyTitle}</h2><p>{t.emptyText}</p><button className="btn primary" onClick={() => setImporting(true)}>{t.importAction}</button></>}</div>} />
         <main className="detail">
-          {draft ? <Editor key={draft.id + draft.kind.type} initial={draft} tree={tree} onDirty={(d) => { dirty.current = d; }} onSave={save} onCancel={() => guard(() => {})} />
+          {draft ? <Editor key={draft.id + draft.kind.type} initial={draft} tree={tree} onDirty={setDirty} onSave={save} onCancel={() => guard(() => {})} />
             : item && summary && item.id === selected ? <Detail key={item.id} item={item} summary={summary} onEdit={edit} onDelete={() => void remove(summary)} onFavorite={() => void favorite(summary)} />
             : !selected && <div className="blank"><Mark />{items.length > 0 && <p>{t.pickItem}</p>}</div>}
         </main>
       </>}
-      {leaving && <Confirm title={t.discardTitle} text={t.discardText} action={t.discard} cancel={t.keepEditing} onConfirm={leaving} onClose={() => setLeaving(null)} />}
+      {leaving && <Confirm title={t.discardTitle} text={t.discardText} action={t.discard} cancel={t.keepEditing} onConfirm={leaving} onClose={() => { setLeaving(null); if (dirty.current) api.unsaved(true).catch(() => {}); }} />}
       {deleting && <Confirm title={t.deleteFolder} text={t.deleteFolderText(deleting.name)} action={t.deleteFolder} onConfirm={() => void remove(deleting)} onClose={() => setDeleting(null)} />}
       {folder && <FolderDialog {...folder} onClose={() => setFolder(null)} onDone={reload} />}
       {importing && <ImportDialog onClose={() => setImporting(false)} onDone={reload} />}

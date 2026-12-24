@@ -38,7 +38,7 @@ export function Editor({ initial, tree, onDirty, onSave, onCancel }: {
     void run(() => onSave({ ...clean, name: item.name.trim() }));
   };
 
-  return (
+  return (<>
     <form className="page editor" onSubmit={submit}>
       <h1>{isNew ? t.newItem(t.types[k.type]) : t.editItem}</h1>
       <div className="row" style={{ alignItems: "flex-end", flexWrap: "nowrap" }}>
@@ -103,11 +103,11 @@ export function Editor({ initial, tree, onDirty, onSave, onCancel }: {
         <button className="btn primary" disabled={busy} title="Ctrl+S">{t.save}</button>
         <button type="button" className="btn" onClick={onCancel}>{t.cancel}</button>
       </div>
-
+    </form>
       {picking && (
         <Dialog title={t.chooseIcon} onClose={() => setPicking(false)}>
           <div className="icons">{Object.entries(BUILTIN).map(([name, Icon]) => (
-            <button type="button" key={name} aria-label={name} aria-pressed={!!item.icon && "builtin" in item.icon && item.icon.builtin === name}
+            <button type="button" key={name} aria-label={t.icons[name] ?? name} aria-pressed={!!item.icon && "builtin" in item.icon && item.icon.builtin === name}
               onClick={() => { set({ icon: { builtin: name } }); setPicking(false); }}><Icon size={20} /></button>
           ))}</div>
           <input ref={file} type="file" hidden accept="image/png,image/jpeg,image/webp,image/gif" onChange={(e) => {
@@ -125,6 +125,5 @@ export function Editor({ initial, tree, onDirty, onSave, onCancel }: {
           <Generator onUse={(p) => { kind({ password: p }); setGenerating(false); }} onCancel={() => setGenerating(false)} />
         </Dialog>
       )}
-    </form>
-  );
+  </>);
 }

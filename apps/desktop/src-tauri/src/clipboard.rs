@@ -58,4 +58,15 @@ impl Clipboard {
             held.until = Some(Instant::now());
         }
     }
+
+    /// There is no next tick: tries for half a second.
+    pub fn clear_before_exit(&mut self) {
+        for _ in 0..10 {
+            self.clear();
+            if self.held.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
