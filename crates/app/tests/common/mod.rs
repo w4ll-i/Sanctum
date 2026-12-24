@@ -151,7 +151,7 @@ pub fn card(name: &str, number: &str) -> Item {
 pub fn identity(name: &str) -> Item {
     let kind = ItemKind::Identity(IdentityData {
         title: String::new(),
-        first_name: "Ann".into(),
+        first_name: "First-Name".into(),
         last_name: "Lastname".into(),
         email: "ann@mail.example".into(),
         phone: "0102030405".into(),

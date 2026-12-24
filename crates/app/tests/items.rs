@@ -169,7 +169,7 @@ fn summaries_show_no_secret() {
     assert_eq!(subtitle(&mut test, long), "•••• 6467");
     // Too short for four digits to say little.
     assert_eq!(subtitle(&mut test, card("card", "1234")), "Ann Holder");
-    assert_eq!(subtitle(&mut test, identity("me")), "Ann Lastname");
+    assert_eq!(subtitle(&mut test, identity("me")), "First-Name Lastname");
     assert_eq!(subtitle(&mut test, new("n", ItemKind::SecureNote)), "");
 }
 

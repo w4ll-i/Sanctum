@@ -3,6 +3,7 @@ import { IMPORT_FORMATS, type ImportFormat, type ImportPreview, type Status } fr
 import { Dialog, Field, PasswordField, useAction } from "../components/ui";
 import { errorText, useApp } from "../context";
 import { useT } from "../i18n";
+import { importWarning } from "../importWarnings";
 import { MIN_PASSWORD } from "./Gate";
 
 export function SettingsPage({ status, onImport }: { status: Status; onImport(): void }) {
@@ -153,7 +154,7 @@ export function ImportDialog({ onClose, onDone }: { onClose(): void; onDone(): P
       {preview ? <>
         <p><strong>{t.importFound(preview.items, preview.folders)}</strong></p>
         {preview.warnings.length > 0 && <div className="notice"><strong>{t.importWarnings(preview.warnings.length)}</strong>
-          <ul className="small selectable" style={{ maxHeight: 180, overflow: "auto", marginTop: 6 }}>{preview.warnings.map((w, n) => <li key={n}>{w}</li>)}</ul></div>}
+          <ul className="small selectable" style={{ maxHeight: 180, overflow: "auto", marginTop: 6 }}>{preview.warnings.map((w, n) => <li key={n}>{importWarning(w, t.locale)}</li>)}</ul></div>}
       </> : <>
         <Field label={t.importFrom}>{(id) => (
           <select id={id} className="input" value={format} onChange={(e) => { setFormat(e.target.value as ImportFormat); setPassword(""); clear(); }}>
