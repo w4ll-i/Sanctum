@@ -831,7 +831,9 @@ The limits of the imports apply when writing and when reading: 64 MiB for the
 file, 100,000 items, 256 URLs, custom fields or old passwords in one item, 16 MiB
 for an item. Writing fails rather than make a file that could not be read. Item ids
 are kept, and must be present and different. A backup is read whole or not at all.
-Another `version` is refused, with an error that names it.
+Another `version` is refused, with an error that names it. Before parsing, the
+reader counts the values and the nesting (at most 5 levels), because a small file
+could otherwise take gigabytes of memory.
 
 A backup does not hold deleted items, the history of the items, the device list,
 the device seed or any key of the account. It does not prove when it was made: an
@@ -844,6 +846,7 @@ Tests: `tests/backup.rs::both_forms_keep_every_item_and_id`,
 `tests/backup.rs::kdf_parameters_are_checked_before_anything_is_derived`,
 `tests/backup.rs::the_import_limits_apply_to_reading_and_writing`,
 `tests/backup.rs::too_many_items_or_values_are_refused`,
+`tests/backup.rs::nested_lists_are_refused_before_they_are_parsed`,
 `tests/backup.rs::an_unknown_version_is_named`,
 `tests/backup.rs::altered_files_never_panic`.
 

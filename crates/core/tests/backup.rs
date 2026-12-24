@@ -21,7 +21,7 @@ fn item(id: u128, kind: ItemKind) -> Item {
         kind,
         name: format!("item {id} é🔑"),
         folder_id: None,
-        favorite: id % 2 == 0,
+        favorite: id.is_multiple_of(2),
         icon: None,
         notes: "line 1\nline \"2\" \\ , ,".into(),
         custom_fields: Vec::new(),
@@ -375,6 +375,35 @@ fn too_many_items_or_values_are_refused() {
         Err(CoreError::Malformed(message)) => assert!(message.contains("too many JSON values")),
         other => panic!("{other:?}"),
     }
+}
+
+/// The content of `kind` is held in memory before its fields are checked, and a
+/// list in a list costs far more there than its two bytes in the file.
+#[test]
+fn nested_lists_are_refused_before_they_are_parsed() {
+    let refused = |kind: &str, words: &str| {
+        let mut file = plain_with(json!([item(1, ItemKind::Folder)]));
+        let text = String::from_utf8(std::mem::take(&mut file)).unwrap();
+        let bomb = text.replace(r#"{"type":"folder"}"#, kind);
+        assert_ne!(bomb, text);
+        match read(bomb.as_bytes(), None) {
+            Err(CoreError::Malformed(message)) => assert!(message.contains(words), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    };
+    // Few commas, one element in every list, within the parser's own depth.
+    let deep = format!("{}{},", "[".repeat(100), "]".repeat(100));
+    refused(
+        &format!(r#"{{"type":"folder","x":[{}0]}}"#, deep.repeat(200_000)),
+        "nested too deeply",
+    );
+    refused(r#"{"type":"folder","x":[[]]}"#, "nested too deeply");
+    refused(r#"{"type":"folder","x":[{"y":0}]}"#, "nested too deeply");
+    // As flat as the model, but far too many of them.
+    refused(
+        &format!(r#"{{"type":"folder"{}}}"#, r#","x":[0]"#.repeat(2_000_001)),
+        "too many JSON values",
+    );
 }
 
 proptest! {

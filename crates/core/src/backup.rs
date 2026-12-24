@@ -51,10 +51,15 @@ const VERSION: u32 = 1;
 const KEY_INFO: &[u8] = b"sanctum/v2/backup";
 /// Room for everything around the base64 text of `data`.
 const HEADER_ROOM: usize = 512;
-/// Most commas outside strings, a measure of how many values a document holds:
-/// parsing lists of empty strings would otherwise take many times its size in
-/// memory. A backup within the other limits has about five million at most.
+/// Most commas outside strings, most lists and objects, and how deep they nest.
+///
+/// The content of an item's `kind` is held in memory before its fields are
+/// checked, at many times its size in the file, so [`read`] counts first. The
+/// other limits leave a backup under 5 million commas and 2 million lists and
+/// objects; the deepest are the URLs, a custom field and a custom icon, at 5.
 const MAX_SEPARATORS: usize = 8_000_000;
+const MAX_CONTAINERS: usize = 2_000_000;
+const MAX_NESTING: usize = 5;
 
 /// What [`read`] found.
 #[derive(Debug)]
@@ -270,11 +275,7 @@ fn read_header(data: &[u8]) -> Result<bool, CoreError> {
 }
 
 fn read_plain(data: &[u8]) -> Result<Vec<Item>, CoreError> {
-    if separators(data) > MAX_SEPARATORS {
-        return Err(CoreError::Malformed(
-            "import file holds too many JSON values".into(),
-        ));
-    }
+    check_shape(data)?;
     let PlainIn { items, .. } = serde_json::from_slice(data).map_err(|e| json_error(&e))?;
     if items.overflow {
         return Err(too_many_items());
@@ -283,19 +284,33 @@ fn read_plain(data: &[u8]) -> Result<Vec<Item>, CoreError> {
     Ok(items.list)
 }
 
-/// The commas of a JSON text that are not inside a string.
-fn separators(data: &[u8]) -> usize {
-    let (mut count, mut in_string, mut escaped) = (0, false, false);
+/// Bounds what parsing `data` can take in memory, without parsing it.
+fn check_shape(data: &[u8]) -> Result<(), CoreError> {
+    let refuse = |why: &str| Err(CoreError::Malformed(format!("import file {why}")));
+    let (mut separators, mut containers, mut depth) = (0, 0, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
     for byte in data {
         match byte {
             _ if escaped => escaped = false,
             b'\\' if in_string => escaped = true,
             b'"' => in_string = !in_string,
-            b',' if !in_string => count += 1,
+            _ if in_string => {}
+            b',' => separators += 1,
+            b'[' | b'{' => {
+                containers += 1;
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return refuse("is nested too deeply");
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    count
+    if separators > MAX_SEPARATORS || containers > MAX_CONTAINERS {
+        return refuse("holds too many JSON values");
+    }
+    Ok(())
 }
 
 /// The rules shared by the writer and the reader.
@@ -359,11 +374,13 @@ fn aad(salt: &[u8; 32], kdf: &KdfParams) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::separators;
+    use super::check_shape;
 
     #[test]
-    fn separators_in_strings_do_not_count() {
-        assert_eq!(separators(br#"{"a":[1,2,"x,\",y\\",3],"b,":""}"#), 4);
-        assert_eq!(separators(br#""unfinished , \"#), 0);
+    fn brackets_in_strings_do_not_count() {
+        assert!(check_shape(br#"[[[[["[[{\"[{\\"]]]],[{}]]"#).is_ok());
+        assert!(check_shape(br#"["\\",[[[[[]]]]]]"#).is_err());
+        // Not JSON: left to the parser.
+        assert!(check_shape(br#"]]}} "unfinished \"#).is_ok());
     }
 }
