@@ -2,7 +2,10 @@ import type { Summary } from "./api/types";
 
 export interface FolderNode { folder: Summary; depth: number; children: FolderNode[] }
 
-/** The folder tree, sorted by name. A folder whose parent is missing, or in a loop, is shown at the root. */
+/** Deepest level shown nested, so that a hostile file cannot exhaust the stack. */
+export const MAX_DEPTH = 64;
+
+/** The folder tree, sorted by name. A folder whose parent is missing, in a loop, or too deep is shown at the root. */
 export function folderTree(folders: Summary[], locale?: string): FolderNode[] {
   const byId = new Map(folders.map((f) => [f.id, f]));
   const parentOf = (f: Summary): string | null => {
@@ -10,6 +13,7 @@ export function folderTree(folders: Summary[], locale?: string): FolderNode[] {
     for (let p = f.folder_id; p; p = byId.get(p)?.folder_id ?? null) {
       if (seen.has(p)) return null;
       seen.add(p);
+      if (seen.size > MAX_DEPTH) return null;
     }
     return f.folder_id && byId.has(f.folder_id) ? f.folder_id : null;
   };

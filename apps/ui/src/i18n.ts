@@ -90,6 +90,7 @@ const en = {
   exportPlain: "Plain text file", exportPlainText: "Anyone who opens this file can read all your passwords.",
   exportPassword: "Password of the backup", exportAction: "Save backup…", exportDone: "Backup saved",
   vaultFile: "Vault file", version: "Version", audit: "Sanctum has had no independent security audit.",
+  broken: "The display stopped working. Your vault is not affected.", reload: "Reload",
   close: "Close", loading: "Loading…",
   errors: {
     wrong_password: "Wrong password.", locked: "The vault is locked.", not_found: "This item no longer exists.", invalid: "Something entered here is not valid.",
@@ -178,6 +179,7 @@ const fr: Strings = {
   exportPlain: "Fichier en clair", exportPlainText: "Toute personne qui ouvre ce fichier peut lire tous vos mots de passe.",
   exportPassword: "Mot de passe de la sauvegarde", exportAction: "Enregistrer la sauvegarde…", exportDone: "Sauvegarde enregistrée",
   vaultFile: "Fichier du coffre", version: "Version", audit: "Sanctum n'a pas fait l'objet d'un audit de sécurité indépendant.",
+  broken: "L'affichage s'est interrompu. Votre coffre n'est pas touché.", reload: "Recharger",
   close: "Fermer", loading: "Chargement…",
   errors: {
     wrong_password: "Mot de passe incorrect.", locked: "Le coffre est verrouillé.", not_found: "Cet élément n'existe plus.", invalid: "Une des valeurs saisies n'est pas valide.",

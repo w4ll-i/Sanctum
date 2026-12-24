@@ -51,7 +51,7 @@ export function List({ items, title, query, selected, searchRef, onQuery, onSele
         <div className="row" style={{ flexWrap: "nowrap" }}>
           <div className="search">
             <Search size={16} />
-            <input ref={searchRef} className="input" type="text" aria-label={t.search} placeholder={`${t.search} (Ctrl+F)`} value={query} spellCheck={false}
+            <input ref={searchRef} className="input" type="text" aria-label={t.search} placeholder={`${t.search} (Ctrl+F)`} value={query} autoComplete="off" spellCheck={false}
               onChange={(e) => onQuery(e.target.value)} onKeyDown={keys} />
             {query && <button className="icon-btn" aria-label={t.clearSearch} onClick={() => { onQuery(""); searchRef.current?.focus(); }}><X size={16} /></button>}
           </div>

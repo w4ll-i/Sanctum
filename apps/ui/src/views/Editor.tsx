@@ -77,9 +77,9 @@ export function Editor({ initial, tree, onDirty, onSave, onCancel }: {
         <div className="pair">{text(t.firstName, k.first_name, (v) => kind({ first_name: v }))}{text(t.lastName, k.last_name, (v) => kind({ last_name: v }))}</div>
         <div className="pair">{text(t.email, k.email, (v) => kind({ email: v }))}{text(t.phone, k.phone, (v) => kind({ phone: v }))}</div>
         {text(t.title, k.title, (v) => kind({ title: v }))}
-        <Field label={t.address}>{(id) => <textarea id={id} className="input" value={k.address} onChange={(e) => kind({ address: e.target.value })} />}</Field>
+        <Field label={t.address}>{(id) => <textarea id={id} className="input" autoComplete="off" spellCheck={false} value={k.address} onChange={(e) => kind({ address: e.target.value })} />}</Field>
       </>}
-      <Field label={t.notes}>{(id) => <textarea id={id} className="input" style={k.type === "secure_note" ? { minHeight: 240 } : undefined} value={item.notes} onChange={(e) => set({ notes: e.target.value })} />}</Field>
+      <Field label={t.notes}>{(id) => <textarea id={id} className="input" autoComplete="off" spellCheck={false} style={k.type === "secure_note" ? { minHeight: 240 } : undefined} value={item.notes} onChange={(e) => set({ notes: e.target.value })} />}</Field>
       <Field label={t.folder}>{(id) => (
         <select id={id} className="input" value={item.folder_id ?? ""} onChange={(e) => set({ folder_id: e.target.value || null })}>
           <option value="">{t.noFolder}</option>
@@ -90,7 +90,7 @@ export function Editor({ initial, tree, onDirty, onSave, onCancel }: {
         {item.custom_fields.length > 0 && <span className="label">{t.customFields}</span>}
         {item.custom_fields.map((f, n) => (
           <div className="with-actions" key={n}>
-            <input className="input" aria-label={t.fieldName} placeholder={t.fieldName} value={f.name} onChange={(e) => field(n, { name: e.target.value })} />
+            <input className="input" autoComplete="off" aria-label={t.fieldName} placeholder={t.fieldName} value={f.name} onChange={(e) => field(n, { name: e.target.value })} />
             <input className="input" aria-label={t.fieldValue} placeholder={t.fieldValue} type={f.hidden ? "password" : "text"} autoComplete="off" value={f.value} onChange={(e) => field(n, { value: e.target.value })} />
             <label className="check small"><input type="checkbox" checked={f.hidden} onChange={(e) => field(n, { hidden: e.target.checked })} />{t.hidden}</label>
             <button type="button" className="icon-btn" aria-label={t.removeField} onClick={() => set({ custom_fields: item.custom_fields.filter((_, i) => i !== n) })}><X size={16} /></button>

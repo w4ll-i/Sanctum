@@ -24,7 +24,7 @@ export function Glyph({ icon, type, name, big }: { icon: Icon | null; type: Item
   let inner;
   if (icon && "custom" in icon && IMAGE.test(icon.custom.mime)) inner = <img alt="" src={`data:${icon.custom.mime};base64,${toStd(icon.custom.data)}`} />;
   else {
-    const I = icon && "builtin" in icon ? BUILTIN[icon.builtin] : undefined;
+    const I = icon && "builtin" in icon && Object.hasOwn(BUILTIN, icon.builtin) ? BUILTIN[icon.builtin] : undefined;
     const initial = Array.from(name.trim())[0]?.toUpperCase();
     if (I) inner = <I size={size} />;
     else if (type === "login" && initial) inner = initial;

@@ -67,6 +67,35 @@ describe("vault", () => {
     expect(document.body.innerHTML).not.toMatch(/GitHub|w4ll-i|vX9/);
   });
 
+  it("locks at once, even with unsaved changes or a dialog open", async () => {
+    await unlocked();
+    await openItem(/GitHub/);
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Username"), "x");
+    await user.click(screen.getByRole("button", { name: "Generate" }));
+    await user.keyboard("{Control>}l{/Control}");
+    expect(await screen.findByRole("heading", { name: "Unlock Sanctum" })).toBeTruthy();
+  });
+
+  it("survives an icon name that is a property of every object", async () => {
+    const api = createDemoApi();
+    await unlocked({ list: async () => (await api.unlock("demo"), (await api.list()).map((i) => ({ ...i, icon: { builtin: "constructor" } }))) });
+    expect(screen.getAllByRole("option").length).toBeGreaterThan(5);
+  });
+
+  it("lets no field be remembered by the browser", async () => {
+    await unlocked();
+    for (const [button, menu] of [["New item", "Card"], ["New item", "Identity"], ["New item", "Login"]] as const) {
+      await user.click(screen.getByRole("button", { name: button }));
+      await user.click(screen.getByRole("menuitem", { name: menu }));
+      await user.click(screen.getByRole("button", { name: "Add a field" }));
+      const open = [...document.querySelectorAll("input:not([type=checkbox]):not([type=file]), textarea")].filter((e) => e.getAttribute("autocomplete") !== "off");
+      expect(open.map((e) => e.outerHTML)).toEqual([]);
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await user.click(screen.getByRole("button", { name: "Discard" }));
+    }
+  });
+
   it("shows a password only on request, and does not reveal its length", async () => {
     await unlocked();
     const page = await openItem(/Router/);
@@ -182,6 +211,12 @@ describe("folders", () => {
     const tree = folderTree([f("a", null), f("b", "a"), f("lost", "gone"), f("x", "y"), f("y", "x"), f("self", "self")]);
     expect(flatten(tree).map((n) => n.folder.id).sort()).toEqual(["a", "b", "lost", "self", "x", "y"]);
     expect([...descendants("a", tree)]).toEqual(["a", "b"]);
+  });
+  it("does not nest a hostile file without limit", () => {
+    const tree = folderTree(Array.from({ length: 5000 }, (_, n) => f(`n${n}`, n ? `n${n - 1}` : null)));
+    const all = flatten(tree);
+    expect(all).toHaveLength(5000);
+    expect(Math.max(...all.map((n) => n.depth))).toBeLessThanOrEqual(64);
   });
   it("matches accents", () => expect(matches({ ...f("Café crème", null) }, "creme cafe")).toBe(true));
 });

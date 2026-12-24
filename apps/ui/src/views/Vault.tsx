@@ -70,7 +70,8 @@ export function Vault({ status }: { status: Status }) {
     setDraft({ ...blankItem(type, view.kind === "folder" ? view.id : null), favorite: view.kind === "favorites" });
   });
   const edit = () => { if (item && item.kind.type !== "passkey") { dirty.current = false; setDraft(item); } };
-  const lock = () => guard(() => void api.lock().catch(fail));
+  // Never waits for an answer: someone who locks wants it locked, unsaved changes included.
+  const lock = () => void api.lock().catch(fail);
 
   const save = async (next: Item) => {
     const saved = await api.save_item(next);
@@ -95,9 +96,10 @@ export function Vault({ status }: { status: Status }) {
 
   const keys = useRef<(e: KeyboardEvent) => void>(() => {});
   keys.current = (e) => {
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || document.querySelector("dialog[open]")) return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
     const key = e.key.toLowerCase();
     if (key === "l") lock();
+    else if (document.querySelector("dialog[open]")) return;
     else if (key === "n") create("login");
     else if (key === "e" && !draft) edit();
     else if (key === "s" && draft) document.querySelector<HTMLFormElement>("form.editor")?.requestSubmit();
@@ -165,7 +167,7 @@ function FolderDialog({ parent, edit, onClose, onDone }: { parent: string | null
   return (
     <Dialog title={edit ? t.renameFolder : parent ? t.subfolder : t.newFolder} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <Field label={t.folderName}>{(id) => <input id={id} className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} />}</Field>
+        <Field label={t.folderName}>{(id) => <input id={id} className="input" autoFocus autoComplete="off" spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} />}</Field>
         {error != null && <p className="error" role="alert">{errorText(error, t)}</p>}
         <div className="row"><button className="btn primary" disabled={busy || !name.trim()}>{t.save}</button><button type="button" className="btn" onClick={onClose}>{t.cancel}</button></div>
       </form>
