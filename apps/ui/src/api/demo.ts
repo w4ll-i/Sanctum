@@ -134,7 +134,7 @@ export function createDemoApi(opts: { state?: "new" | "locked"; password?: strin
     async import_open() {
       open(); await wait(150);
       pending = [{ ...blankItem("login"), id: uid(), name: "Imported site", kind: { type: "login", username: "me", password: "S3cure!pass-phrase", uris: ["https://example.org"], totp: null }, updated_ms: Date.now() }];
-      return { items: 1, folders: 0, warnings: ["row 4: unknown column \"reprompt\" was not imported"] };
+      return { items: 1, folders: 0, warnings: ["column \"reprompt\" not imported (count: 1)"] };
     },
     async import_commit() { open(); const n = pending?.length ?? 0; items = [...items, ...(pending ?? [])]; pending = null; return n; },
     async import_cancel() { pending = null; },

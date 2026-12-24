@@ -1,7 +1,7 @@
 name: desktop
 
 # Checks the interface and the Windows app on every push, and keeps the
-# installer as an artifact. Pushing a tag such as desktop-v2.0.0-alpha.1 also
+# installer as an artifact. Pushing a tag such as desktop-v2.0.0 also
 # publishes it as a release.
 on:
   push:
@@ -77,12 +77,22 @@ jobs:
           cargo clippy --release --locked --all-targets -- -D warnings
           cargo test --release --locked
 
-      - name: Install, start, uninstall
+      - name: Install over the first version, start, uninstall
         shell: pwsh
         run: |
+          $folder = "$env:LOCALAPPDATA/Sanctum"
+          # The first published version, with a file in the place of a vault.
+          $old = "$env:RUNNER_TEMP/old-setup.exe"
+          Invoke-WebRequest https://github.com/w4ll-i/Sanctum/releases/download/desktop-v2.0.0-alpha.1/Sanctum_2.0.0-alpha.1_x64-setup.exe -OutFile $old
+          if ((Get-FileHash $old).Hash -ne '11167a1f82963f6546665b27d0de69ee4d6920c39b1e7c493b102cad990b4ce9') { throw 'not the published file' }
+          Start-Process $old -ArgumentList '/S' -Wait
+          $before = (Get-FileHash "$folder/sanctum.exe").Hash
+          New-Item -ItemType Directory -Force "$env:APPDATA/Sanctum" | Out-Null
+          Set-Content "$env:APPDATA/Sanctum/kept.txt" 'kept'
+          # The new version, over it.
           $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
           Start-Process $setup -ArgumentList '/S' -Wait
-          $folder = "$env:LOCALAPPDATA/Sanctum"
+          if ((Get-FileHash "$folder/sanctum.exe").Hash -eq $before) { throw 'the app was not updated' }
           $app = Start-Process "$folder/sanctum.exe" -PassThru
           Start-Sleep 10
           if ($app.HasExited) { throw "the app stopped: $($app.ExitCode)" }
@@ -91,7 +101,7 @@ jobs:
           Start-Process "$folder/uninstall.exe" -ArgumentList '/S' -Wait
           for ($i = 0; $i -lt 30 -and (Test-Path "$folder/sanctum.exe"); $i++) { Start-Sleep 1 }
           if (Test-Path "$folder/sanctum.exe") { throw 'still installed' }
-          if (-not (Test-Path "$env:APPDATA/Sanctum")) { throw 'the uninstaller removed the vault' }
+          if ((Get-Content "$env:APPDATA/Sanctum/kept.txt") -ne 'kept') { throw 'the vault folder was changed' }
 
       - name: Checksum
         shell: bash

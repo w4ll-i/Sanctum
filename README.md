@@ -24,7 +24,7 @@ Sanctum keeps your passwords on a machine you own, encrypted. No cloud account, 
 
 | | For | State |
 |---|---|---|
-| [**Windows app (v2)**](#windows-app) | One PC, nothing else to install | Alpha |
+| [**Windows app (v2)**](#windows-app) | One PC, nothing else to install | New |
 | [**Web app (v1)**](#web-app) | Several devices on your network, with a Docker server | Stable |
 
 They do not share a vault. The Windows app can import an export of the web app. Sync, a browser extension and Android are planned for v2.
@@ -207,7 +207,7 @@ The goal is one Rust core shared by desktop apps (Windows, Linux, macOS), an And
 | Step | State |
 |---|---|
 | Rust core and WebAssembly bindings | Done |
-| Windows app, on one PC | Alpha |
+| Windows app, on one PC | Released (2.0.0) |
 | Home server and sync | Next |
 | Browser extension, passkeys, Android, Linux and macOS apps | Planned |
 
