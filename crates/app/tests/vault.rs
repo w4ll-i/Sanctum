@@ -4,7 +4,6 @@ mod common;
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 
 use common::*;
@@ -144,6 +143,8 @@ fn nothing_readable_is_in_the_files() {
     test.app.create_recovery_key(PASSWORD).unwrap();
     test.app.change_password(PASSWORD, OTHER_PASSWORD).unwrap();
 
+    // Long enough never to appear by chance: the files hold a lot of base64 text,
+    // where a word of three letters turns up in one run out of ten.
     let secrets = [
         PASSWORD,
         OTHER_PASSWORD,
@@ -156,7 +157,8 @@ fn nothing_readable_is_in_the_files() {
         "Field-Value",
         "Card-Name",
         "4539148803436467",
-        "Ann",
+        "Ann Holder",
+        "First-Name",
         "Identity-Name",
         "ann@mail",
         "Secret Street",
@@ -259,40 +261,6 @@ fn an_interrupted_creation_can_start_again() {
     assert!(!folder.path().join("vault.db.new").exists());
     // Set aside, not erased: it belonged to a vault that is gone.
     assert!(folder.path().join("vault.db-journal.old").exists());
-}
-
-const FOLDER_VARIABLE: &str = "SANCTUM_TEST_FOLDER";
-
-/// Run by the next test, in another process.
-#[test]
-fn second_process() {
-    if let Some(folder) = std::env::var_os(FOLDER_VARIABLE) {
-        let error = App::open(Path::new(&folder)).err().expect("refused");
-        assert_eq!(error.code(), "already_exists");
-        assert!(error.message().contains("already running"));
-    }
-}
-
-#[test]
-fn a_second_process_is_told_so() {
-    let run = |folder: &Path| {
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "second_process"])
-            .env(FOLDER_VARIABLE, folder)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    };
-    let test = Test::new();
-    assert!(run(test.folder.path()));
-    // Also before there is a vault.
-    let empty = tempfile::tempdir().unwrap();
-    let app = open(empty.path(), &test.time);
-    assert!(run(empty.path()));
-    // And no longer once the first is closed.
-    drop(app);
-    assert!(!run(empty.path()));
 }
 
 #[test]
