@@ -501,10 +501,10 @@ fn item_to_json(item: &Item) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     Ok(json)
 }
 
-/// The size of an item as JSON, measured without writing it anywhere.
-pub(crate) fn json_size(item: &Item) -> Result<usize, CoreError> {
+/// The size of a value (an item) as JSON, measured without writing it anywhere.
+pub(crate) fn json_size(value: &impl Serialize) -> Result<usize, CoreError> {
     let mut size = CountingWriter(0);
-    serde_json::to_writer(&mut size, item).map_err(not_serialized)?;
+    serde_json::to_writer(&mut size, value).map_err(not_serialized)?;
     Ok(size.0)
 }
 

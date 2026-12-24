@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod aead;
+pub mod backup;
 pub mod devices;
 mod encoding;
 pub mod error;

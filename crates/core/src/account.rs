@@ -88,6 +88,14 @@
 //! change it, while [`rotate_account_key`] (same salt, same password) does not.
 //! [`recover`] cannot carry the device list over; see [`devlist_root`].
 //!
+//! # The device seed at rest
+//!
+//! [`seal_device_seed`] protects the seed of this device's
+//! [`DeviceIdentity`] under the account key, for the application to store:
+//! AAD `b"sanctum/v2/device-seed" || account_id || device_id`. The account key
+//! does not change with the password, so neither does the sealed seed; after an
+//! account key rotation it has to be sealed again.
+//!
 //! # Preconditions shared by the functions taking an [`UnlockedAccount`]
 //!
 //! The `acc` argument must be the account obtained from the *same* `bundle`
@@ -109,7 +117,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::aead::{open, seal};
-use crate::identity::DeviceIdentity;
+use crate::identity::{DeviceId, DeviceIdentity};
 use crate::kdf::{
     derive_master_key, derive_subkeys, devlist_root_seed, hkdf32, KdfParams, SubKeys,
 };
@@ -125,6 +133,8 @@ const RECOVERY_AAD: &[u8] = b"sanctum/v2/account-recovery";
 const RECOVERY_INFO: &[u8] = b"sanctum/v2/recovery";
 /// HKDF `info` deriving the public identifier of an account key.
 const KEY_ID_INFO: &[u8] = b"sanctum/v2/account-key-id";
+/// AAD prefix of a device seed sealed under the account key.
+const DEVICE_SEED_AAD: &[u8] = b"sanctum/v2/device-seed";
 /// The greatest [`AccountBundle::generation`]: 2^53 - 1, the greatest integer
 /// that a JavaScript number holds exactly.
 pub const MAX_GENERATION: u64 = (1 << 53) - 1;
@@ -553,6 +563,44 @@ pub fn change_password_and_rotate_key(
     Ok((new_bundle, new_acc, current.account_key))
 }
 
+/// Seals the seed of `device` under the account key, to be stored on that device
+/// (see the module documentation). Its [`DeviceId`] is stored next to it.
+///
+/// # Panics
+///
+/// Panics if the OS random number generator is unavailable.
+pub fn seal_device_seed(acc: &UnlockedAccount, device: &DeviceIdentity) -> Vec<u8> {
+    let aad = device_seed_aad(acc, &device.public().id());
+    seal(&acc.account_key, device.seed().as_slice(), &aad)
+}
+
+/// Opens a seed sealed by [`seal_device_seed`] for the device `id`.
+///
+/// # Errors
+///
+/// - [`CoreError::Decrypt`] if it was altered, or sealed under another account
+///   key, for another account or for another device.
+/// - [`CoreError::Malformed`] if it is not a valid envelope, or does not hold the
+///   32-byte seed of the device `id`.
+pub fn open_device_seed(
+    acc: &UnlockedAccount,
+    id: &DeviceId,
+    sealed: &[u8],
+) -> Result<DeviceIdentity, CoreError> {
+    let malformed = || CoreError::Malformed("device seed does not match its device".into());
+    let bytes = open(&acc.account_key, sealed, &device_seed_aad(acc, id))?;
+    if bytes.len() != 32 {
+        return Err(malformed());
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&bytes);
+    let device = DeviceIdentity::from_seed(seed);
+    if device.public().id() != *id {
+        return Err(malformed());
+    }
+    Ok(device)
+}
+
 /// How a received bundle relates to the one a client knows (see
 /// [`compare_bundles`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -801,7 +849,12 @@ fn recovery_aad(bundle: &AccountBundle) -> Vec<u8> {
     .concat()
 }
 
-fn random_salt() -> [u8; 32] {
+/// `b"sanctum/v2/device-seed" || account_id || device_id`.
+fn device_seed_aad(acc: &UnlockedAccount, id: &DeviceId) -> Vec<u8> {
+    [DEVICE_SEED_AAD, acc.account_id.as_bytes(), &id.0].concat()
+}
+
+pub(crate) fn random_salt() -> [u8; 32] {
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).expect("OS random number generator unavailable");
     salt
