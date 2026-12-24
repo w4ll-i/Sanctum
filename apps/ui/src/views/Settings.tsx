@@ -109,12 +109,16 @@ function Export({ onClose }: { onClose(): void }) {
   const t = useT();
   const { api, toast } = useApp();
   const [mode, setMode] = useState<"encrypted" | "plain">("encrypted");
+  const [skipped, setSkipped] = useState(0);
   const [master, setMaster] = useState(""), [pass, setPass] = useState(""), [again, setAgain] = useState("");
   const { busy, error, run } = useAction();
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    void run(async () => { if (await api.export_vault(mode, master, mode === "encrypted" ? pass : null)) { toast(t.exportDone); onClose(); } });
+    void run(async () => { const done = await api.export_vault(mode, master, mode === "encrypted" ? pass : null);
+      if (done?.skipped) setSkipped(done.skipped);
+      else if (done) { toast(t.exportDone); onClose(); } });
   };
+  if (skipped) return <Dialog title={t.exportTitle} onClose={onClose}><p className="notice warn" role="alert">{t.exportSkipped(skipped)}</p><div><button className="btn primary" onClick={onClose}>{t.close}</button></div></Dialog>;
   return (
     <Dialog title={t.exportTitle} onClose={() => !busy && onClose()}>
       <form className="stack" onSubmit={submit}>

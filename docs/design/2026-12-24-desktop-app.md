@@ -35,7 +35,8 @@ apps/ui          React interface; talks to an `Api` interface, with an in-memory
 
 ## Decisions
 
-- **Storage:** SQLite file `vault.db` in the app data folder. Tables: `meta` (bundle, device seed sealed
+- **Storage:** SQLite file `vault.db` in `%APPDATA%\Sanctum` (or the folder named by `SANCTUM_DIR`), which
+  the uninstaller never touches. Tables: `meta` (bundle, device seed sealed
   under the account key, device list, clock, settings) and `items` (encrypted versions). Item content,
   names and folders are never stored in clear. The schema has a version number. Every operation is one
   transaction; a failed write changes nothing.
@@ -68,7 +69,8 @@ type. Errors are `{ code, message }`, with codes: `wrong_password`, `locked`, `n
 type ItemType = "login" | "passkey" | "card" | "secure_note" | "identity" | "folder"
 interface Summary { id: string; type: ItemType; name: string; subtitle: string; folder_id: string | null;
   favorite: boolean; icon: Icon | null; uri: string | null; has_totp: boolean; updated_ms: number; conflict: boolean }
-interface Status { state: "new" | "locked" | "unlocked"; vault_path: string; version: string }
+interface Status { state: "new" | "locked" | "unlocked"; vault_path: string; version: string;
+  unreadable: number /* damaged items, missing from the lists */ }
 interface Settings { language: "auto" | "fr" | "en"; theme: "auto" | "light" | "dark";
   auto_lock_minutes: number /* 0 = never */; clipboard_seconds: number /* 0 = never */;
   breach_check: boolean; close_to_tray: boolean }
@@ -101,7 +103,8 @@ import_open(format, password | null): { items: number; folders: number; warnings
                                                // opens a file dialog; null = cancelled
 import_commit(): number
 import_cancel()
-export_vault(mode: "encrypted" | "plain", password, export_password | null): boolean   // false = cancelled
+export_vault(mode: "encrypted" | "plain", password, export_password | null): { items: number; skipped: number } | null
+                                               // null = cancelled; skipped = damaged items
 copy_text(text)
 get_settings(): Settings
 set_settings(settings)

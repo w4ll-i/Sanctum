@@ -134,6 +134,7 @@ export function Vault({ status }: { status: Status }) {
       ) : <>
         <List items={shown} title={title} query={query} selected={selected} searchRef={search} onQuery={setQuery} onSelect={select}
           onOpen={(id) => { if (id === selected) edit(); else select(id); }} onNew={create}
+          notice={status.unreadable > 0 ? t.unreadable(status.unreadable) : undefined}
           empty={<div className="empty">{query.trim() ? <p>{t.noResults(query.trim())}</p> : items.length ? <p>{t.emptyFolder}</p>
             : <><h2>{t.emptyTitle}</h2><p>{t.emptyText}</p><button className="btn primary" onClick={() => setImporting(true)}>{t.importAction}</button></>}</div>} />
         <main className="detail">

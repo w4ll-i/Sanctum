@@ -21,7 +21,7 @@ export interface Summary {
   id: string; type: ItemType; name: string; subtitle: string; folder_id: string | null; favorite: boolean;
   icon: Icon | null; uri: string | null; has_totp: boolean; updated_ms: number; conflict: boolean;
 }
-export interface Status { state: "new" | "locked" | "unlocked"; vault_path: string; version: string }
+export interface Status { state: "new" | "locked" | "unlocked"; vault_path: string; version: string; unreadable: number }
 export interface Settings {
   language: "auto" | "fr" | "en"; theme: "auto" | "light" | "dark"; auto_lock_minutes: number;
   clipboard_seconds: number; breach_check: boolean; close_to_tray: boolean;
@@ -72,7 +72,7 @@ export interface Api {
   import_open(format: ImportFormat, password: string | null): Promise<ImportPreview | null>;
   import_commit(): Promise<number>;
   import_cancel(): Promise<void>;
-  export_vault(mode: "encrypted" | "plain", password: string, export_password: string | null): Promise<boolean>;
+  export_vault(mode: "encrypted" | "plain", password: string, export_password: string | null): Promise<{ items: number; skipped: number } | null>;
   copy_text(text: string): Promise<void>;
   get_settings(): Promise<Settings>;
   set_settings(settings: Settings): Promise<void>;

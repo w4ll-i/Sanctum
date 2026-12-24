@@ -62,7 +62,7 @@ export function createDemoApi(opts: { state?: "new" | "locked"; password?: strin
   const logins = () => items.flatMap((i) => (i.kind.type === "login" && i.kind.password ? [{ i, p: i.kind.password }] : []));
 
   return {
-    async status() { return { state, vault_path: "(demo)", version: "demo" }; },
+    async status() { return { state, vault_path: "(demo)", version: "demo", unreadable: 0 }; },
     async create_vault(password) { if (password.length < 12) throw new ApiError("invalid", "too short"); await wait(200); master = password; state = "unlocked"; },
     async unlock(password) { await wait(200); check(password); state = "unlocked"; },
     async lock() { state = "locked"; pending = null; lockHandlers.forEach((h) => h()); },
@@ -138,7 +138,7 @@ export function createDemoApi(opts: { state?: "new" | "locked"; password?: strin
     },
     async import_commit() { open(); const n = pending?.length ?? 0; items = [...items, ...(pending ?? [])]; pending = null; return n; },
     async import_cancel() { pending = null; },
-    async export_vault(_mode, p) { open(); check(p); return true; },
+    async export_vault(_mode, p) { open(); check(p); return { items: items.length, skipped: 0 }; },
     async copy_text(text) { await navigator.clipboard?.writeText(text).catch(() => {}); },
     async get_settings() { return { ...settings }; },
     async set_settings(s) { settings = { ...s }; },

@@ -190,7 +190,7 @@ describe("vault", () => {
   });
 
   it("asks for the master password and a separate one to export", async () => {
-    const export_vault = vi.fn(async () => true);
+    const export_vault = vi.fn(async () => ({ items: 8, skipped: 2 }));
     await unlocked({ export_vault });
     await user.click(screen.getByRole("button", { name: "Settings" }));
     await user.click(screen.getByRole("button", { name: "Back up" }));
@@ -201,6 +201,7 @@ describe("vault", () => {
     await user.type(screen.getByLabelText("Master password"), "demo");
     await user.click(save);
     expect(export_vault).toHaveBeenCalledWith("encrypted", "demo", "twelve letters");
+    expect((await screen.findByRole("alert")).textContent).toContain("2 damaged items");
   });
 });
 
