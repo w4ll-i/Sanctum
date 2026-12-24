@@ -36,10 +36,7 @@ impl App {
         let (_, mut item) = self.read(&id)?;
         let tree = self.session()?.tree();
         item.folder_id = item.folder_id.filter(|id| tree.has(id));
-        if let ItemKind::Passkey(passkey) = &mut item.kind {
-            zeroize::Zeroize::zeroize(&mut passkey.private_key_pkcs8);
-        }
-        Ok(item)
+        Ok(for_interface(item))
     }
 
     /// Creates an item (nil id) or replaces one, and returns it as saved.
@@ -145,7 +142,7 @@ impl App {
         let versions = stored.history.iter().rev();
         let items = versions
             .filter(|version| heads.contains(&version.hlc) && !version.deleted)
-            .map(|version| decrypt_item(account.account_key(), version))
+            .map(|version| decrypt_item(account.account_key(), version).map(for_interface))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| AppError::damaged())?;
         if !heads.is_empty() {
@@ -306,12 +303,20 @@ pub(crate) fn valid_icon(icon: &Icon) -> bool {
     }
 }
 
+/// An item as the interface may see it: without the private key of a passkey.
+fn for_interface(mut item: Item) -> Item {
+    if let ItemKind::Passkey(passkey) = &mut item.kind {
+        zeroize::Zeroize::zeroize(&mut passkey.private_key_pkcs8);
+    }
+    item
+}
+
 #[cfg(test)]
 mod tests {
     use sanctum_core::identity::DeviceId;
     use sanctum_core::sync::hlc::HlcClock;
     use sanctum_core::sync::merge::{apply_local, edit_hlc, ItemStore, MemoryStore};
-    use sanctum_core::vault::encrypt_item;
+    use sanctum_core::vault::{encrypt_item, PasskeyData};
 
     use super::*;
     use crate::testing::{app, note};
@@ -362,5 +367,29 @@ mod tests {
         assert!(!conflict(&app));
         assert!(app.conflict_versions(item.id).unwrap().is_empty());
         assert_eq!(app.get_item(item.id).unwrap().notes, "second edit");
+    }
+
+    /// Both ways of reading a whole item go through `for_interface`.
+    #[test]
+    fn the_private_key_of_a_passkey_is_removed() {
+        let mut item = note("key", "");
+        item.kind = ItemKind::Passkey(PasskeyData {
+            rp_id: "example.com".into(),
+            rp_name: String::new(),
+            user_handle: vec![1],
+            user_name: "ann".into(),
+            credential_id: vec![2],
+            private_key_pkcs8: vec![3; 32],
+            alg: -7,
+            sign_count: 0,
+        });
+        let ItemKind::Passkey(shown) = for_interface(item).kind.clone() else {
+            panic!("the type changed");
+        };
+        assert!(shown.private_key_pkcs8.is_empty());
+        assert_eq!(
+            (shown.credential_id.as_slice(), shown.user_name.as_str()),
+            (&[2][..], "ann")
+        );
     }
 }
