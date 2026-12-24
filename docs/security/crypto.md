@@ -9,9 +9,10 @@ primitives from third-party crates, some of them pre-1.0. The way they are put
 together is this project's own design, and nobody outside the project has
 reviewed it.
 
-Only the core library and the bindings exist. There is no app, server,
-extension or sync transport yet. Where this document says "the caller" or "the
-application", that code still has to be written, and it carries obligations.
+Besides the core library and the bindings there is one application, the
+standalone desktop app (`crates/app`). There is no server, extension or sync
+transport yet. Where this document says "the caller" or "the application", that
+code carries obligations.
 
 ## Reading this document
 
@@ -94,7 +95,8 @@ flowchart TD
 | Account key | 32 random bytes | item keys and tombstones | wrapped in the account bundle; in memory when unlocked; given to a paired device |
 | Item key | 32 random bytes, new at every encryption | one item blob | wrapped beside the blob |
 | Tombstone key | HKDF(account key, `sanctum/v2/tombstone`) | authenticity of deletions | memory, derived when needed |
-| Device seed | 32 random bytes | the four device key pairs | stored by the application (the core does not say how) |
+| Device seed | 32 random bytes | the four device key pairs | stored by the application, sealed under the account key |
+| Backup key | HKDF(Argon2id(NFC(backup password), salt, params), `sanctum/v2/backup`) | one backup file | memory, only while writing or reading it |
 | Pairing session key | hybrid key exchange | SAS and Welcome | memory, one pairing |
 
 The **account bundle** is the stored, non-secret record: version (2),
@@ -255,6 +257,7 @@ signature group).
 | `sanctum/v2/recovery` | 32 recovery code bytes | the label |
 | `sanctum/v2/tombstone` | account key | the label |
 | `sanctum/v2/account-key-id` | account key | the label; the first 16 bytes are used, and public |
+| `sanctum/v2/backup` | Argon2id output for the backup password | the label |
 | `sanctum/v2/dev/x25519` | device (or root) seed | the label |
 | `sanctum/v2/dev/mlkem-d` | device (or root) seed | the label |
 | `sanctum/v2/dev/mlkem-z` | device (or root) seed | the label |
@@ -275,11 +278,13 @@ the two header bytes come first.
 | `sanctum/v2/account-recovery` | recovery wrap of the account key | `label \|\| account_id (16) \|\| account_key_id (16)` (59 bytes) |
 | `sanctum/v2/itemkey` | wrapped item key | `label \|\| item_id` (34 bytes) |
 | `sanctum/v2/item` | item blob and tombstone | `label \|\| item_id \|\| hlc (28) \|\| prev \|\| merged \|\| deleted` |
+| `sanctum/v2/device-seed` | device seed at rest | `label \|\| account_id (16) \|\| device_id (16)` (54 bytes) |
 
 `prev` is `0x00`, or `0x01 || prev_hlc (28)`. `merged` is a count byte (0 to 20)
 followed by that many 28-byte `hlc`s. `deleted` is `0x00` or `0x01`. The total
 is 62 bytes, or 90 with a previous version, plus 28 per merged entry. The
-Welcome of a pairing uses the 32-byte transcript as its `aad`, with no label.
+Welcome of a pairing uses the 32-byte transcript as its `aad`, with no label. A
+[backup](#backup-files) uses its header, with no label either.
 
 An `hlc` in binary is `wall_ms` (u64 big-endian) `|| counter` (u32 big-endian)
 `|| device_id` (16).
@@ -319,6 +324,12 @@ exchange, Ed25519 and ML-DSA-65 for signatures. The ML-KEM seed is `d || z`.
 
 The device identifier is the first 16 bytes of the fingerprint.
 
+**At rest**, `seal_device_seed` seals the seed under the account key, bound to the
+account and to the device identifier, which the application stores beside it.
+Opening it checks that the seed gives that identifier. The account key survives a
+password change and a recovery, so the sealed seed does too. After an account-key
+rotation it has to be sealed again.
+
 **Signatures.** A `HybridSignature` holds an Ed25519 signature (64 bytes) and
 an ML-DSA-65 signature (3309 bytes) of the same `sig_message`. ML-DSA uses the
 deterministic variant with an empty context string. Ed25519 is verified with
@@ -344,7 +355,9 @@ Tests: `tests/identity.rs::both_halves_are_required`,
 `tests/identity.rs::encapsulate_rejects_a_low_order_x25519_key`,
 `tests/identity.rs::decapsulate_rejects_a_low_order_ephemeral_key`,
 `tests/identity.rs::tampered_kem_ciphertext_gives_different_key_or_error`,
-`tests/identity.rs::validate_rejects_an_invalid_mlkem_key`.
+`tests/identity.rs::validate_rejects_an_invalid_mlkem_key`,
+`tests/account.rs::device_seed_follows_the_documented_layout`,
+`tests/account.rs::device_seed_is_bound_to_its_account_and_device`.
 
 ## Items, tombstones and rotation
 
@@ -793,6 +806,50 @@ Tests: `src/account.rs::code_known_answers`,
 `tests/account.rs::rotate_clears_recovery_key`,
 `tests/devices.rs::recovery_starts_a_new_device_list`.
 
+## Backup files
+
+A backup holds every item of a vault in one JSON file. Its password is its own,
+not the master password, and nothing else is needed to read it.
+
+```text
+encrypted = {"format": "sanctum-backup", "version": 1, "encrypted": true, "salt", "kdf", "data"}
+plain     = {"format": "sanctum-backup", "version": 1, "encrypted": false, "items": [item, ...]}
+
+key  = HKDF(Argon2id(NFC(password), salt, kdf), "sanctum/v2/backup")
+data = seal(key, JSON(plain), aad)
+aad  = "sanctum-backup" || version (u32 BE) || salt (32) || m_kib || t || p     (u32 BE each)
+```
+
+The salt is new for every file. The KDF parameters have the floor and the ceiling
+of an account, checked before anything is derived. A wrong password and an altered
+file both give `WrongPassword`.
+
+**The plain form protects nothing**: whoever has the file reads every secret, and
+can change it unnoticed.
+
+The limits of the imports apply when writing and when reading: 64 MiB for the
+file, 100,000 items, 256 URLs, custom fields or old passwords in one item, 16 MiB
+for an item. Writing fails rather than make a file that could not be read. Item ids
+are kept, and must be present and different. A backup is read whole or not at all.
+Another `version` is refused, with an error that names it. Before parsing, the
+reader counts the values and the nesting (at most 5 levels), because a small file
+could otherwise take gigabytes of memory.
+
+A backup does not hold deleted items, the history of the items, the device list,
+the device seed or any key of the account. It does not prove when it was made: an
+old one is as valid as a new one.
+
+Tests: `tests/backup.rs::both_forms_keep_every_item_and_id`,
+`tests/backup.rs::an_encrypted_backup_follows_the_documented_layout`,
+`tests/backup.rs::every_field_of_the_header_is_authenticated`,
+`tests/backup.rs::an_encrypted_backup_asks_for_its_password`,
+`tests/backup.rs::kdf_parameters_are_checked_before_anything_is_derived`,
+`tests/backup.rs::the_import_limits_apply_to_reading_and_writing`,
+`tests/backup.rs::too_many_items_or_values_are_refused`,
+`tests/backup.rs::nested_lists_are_refused_before_they_are_parsed`,
+`tests/backup.rs::an_unknown_version_is_named`,
+`tests/backup.rs::altered_files_never_panic`.
+
 ## Sanctum v1 import (read only)
 
 `import_sanctum_v1` decrypts an export of Sanctum v1. That format was fixed by
@@ -918,6 +975,7 @@ the others.
 |---|---|---|
 | Encryption envelope | first two bytes: version `0x02` and algorithm `0x01` | `Malformed` |
 | Account bundle | `version`, 2 | `Malformed` |
+| Backup file | `version`, 1; unknown fields are refused | `Import`, with the version in the message |
 | Pairing offer | `v`, 2; unknown fields are refused | refused, so the pairing does not start |
 | Keys, AADs, MACs and signatures | the `sanctum/v2/` prefix of their labels | authentication fails |
 | Item (the plaintext) | none; unknown fields are refused at every level | `Malformed`: the item cannot be read, but nothing is stripped from it |
@@ -948,6 +1006,7 @@ Tests: `tests/devices.rs::an_unknown_operation_fails_only_the_record_that_holds_
 `tests/aead.rs::unknown_algorithm_is_malformed`,
 `tests/pairing.rs::parse_offer_rejects_any_other_version`,
 `tests/pairing.rs::parse_offer_rejects_unknown_fields`,
+`tests/backup.rs::an_unknown_version_is_named`,
 `tests/vault.rs::unknown_item_fields_are_refused`.
 
 ## Known limits

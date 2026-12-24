@@ -4,28 +4,70 @@
 
 # Sanctum
 
-**A self-hosted, zero-knowledge password manager for your own network**
+**A password manager that stays with you: on your PC, or on a server you own**
 
 [![Release](https://img.shields.io/github/v/release/w4ll-i/Sanctum)](https://github.com/w4ll-i/Sanctum/releases)
 [![CI](https://github.com/w4ll-i/Sanctum/actions/workflows/core.yml/badge.svg)](https://github.com/w4ll-i/Sanctum/actions/workflows/core.yml)
-[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](#quick-start)
+[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](#web-app)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](#license)
 
 </div>
 
-Sanctum keeps your passwords on a machine you own. Your browser encrypts everything before it is sent, so the server only stores data it cannot read. No cloud account, no telemetry, and no port to open on the internet.
+Sanctum keeps your passwords on a machine you own, encrypted. No cloud account, no telemetry, and no port to open on the internet.
+
+<p align="center"><img src="docs/images/desktop.png" alt="The Sanctum app for Windows: folders on the left, the list of items, and an open login" width="820"></p>
 
 > [!WARNING]
 > Sanctum is a personal project and has had no independent security audit. Keep a backup of anything you cannot afford to lose.
 
-## Project status
+## Two versions
 
-| | State | What it is |
+| | For | State |
 |---|---|---|
-| **v1** | Usable today | The web app in this README: `backend/`, `frontend/`, `nginx/` |
-| **v2** | In development | A rewrite around a shared Rust core. Only the core exists so far (`crates/`): there is no v2 app to install yet |
+| [**Windows app (v2)**](#windows-app) | One PC, nothing else to install | Alpha |
+| [**Web app (v1)**](#web-app) | Several devices on your network, with a Docker server | Stable |
 
-## Quick start
+They do not share a vault. The Windows app can import an export of the web app. Sync, a browser extension and Android are planned for v2.
+
+## Windows app
+
+Download the installer from the [releases](https://github.com/w4ll-i/Sanctum/releases) (`desktop-v…`) and run it. No administrator rights are needed.
+
+The installer is not signed, because a certificate is paid, so Windows warns about an unknown publisher: choose **More info**, then **Run anyway**. Each release includes a `SHA256SUMS.txt` to check the file.
+
+- **Logins, notes, cards and identities** in nested folders, with favorites, icons and search
+- **One-time codes**, password and passphrase generator, password history
+- **Password health** and a **breach check** ([Have I Been Pwned](https://haveibeenpwned.com/Passwords)). It is the only time the app uses the internet, only when you start it, and it sends 5 characters of a hash, never a password
+- **Import** from Bitwarden, Chrome, Edge, Firefox, 1Password, KeePass and Sanctum v1
+- **Encrypted backups** that restore on any PC, and a **recovery key** for a forgotten master password
+- **Auto-lock**, clipboard cleared after 30 seconds and kept out of the Windows clipboard history
+- English and French, light and dark
+
+| Shortcut | |
+|---|---|
+| `Ctrl+F` | Search |
+| `Ctrl+N` | New login |
+| `Ctrl+E`, `Ctrl+S` | Edit, save |
+| `Ctrl+L` | Lock |
+
+**Your vault** is one encrypted file, `%APPDATA%\Sanctum\vault.db`. Uninstalling the app leaves it there. It exists only on your PC, so save a backup elsewhere from **Settings**. To keep the vault in another folder, set the `SANCTUM_DIR` environment variable.
+
+**How it is protected.** Argon2id (256 MiB) turns the master password into a key, and XChaCha20-Poly1305 encrypts every item. Keys stay in the Rust part of the app; the interface has no access to the network. What stays readable in the file: your settings, the number of items, their approximate size and when they changed. Details are in [`docs/security/crypto.md`](docs/security/crypto.md). Like any password manager, it cannot protect an unlocked vault from malware running on your PC.
+
+### Build it
+
+You need [Rust](https://rustup.rs) (with the Visual Studio C++ Build Tools) and Node.js 24.
+
+```powershell
+npm ci --prefix apps/ui
+npm ci --prefix apps/desktop
+cd apps/desktop
+npx tauri build
+```
+
+The code is in `crates/core` (cryptography), `crates/app` (vault), `apps/desktop` (window) and `apps/ui` (interface).
+
+## Web app
 
 You need [Docker](https://docs.docker.com/get-docker/) with Compose.
 
@@ -38,7 +80,9 @@ docker compose up -d
 Open **https://localhost**, accept the warning about the self-signed certificate, name your vault and create your account.
 
 > [!IMPORTANT]
-> There is no way to recover a forgotten master password: nobody else, including the server, has it.
+> In the web app there is no way to recover a forgotten master password: nobody else, including the server, has it.
+
+The rest of this page is about the web app.
 
 ## Features
 
@@ -156,15 +200,16 @@ AES-256-GCM ──► encrypted blobs stored on server
 
 The server never sees your master password, your vault key or any item in clear text. It does see your email address, how many items you have, their type and when they change.
 
-## Sanctum v2
+## Where v2 is going
 
 The goal is one Rust core shared by desktop apps (Windows, Linux, macOS), an Android app, a browser extension and a small home server, still without opening a port to the internet.
 
 | Step | State |
 |---|---|
 | Rust core and WebAssembly bindings | Done |
+| Windows app, on one PC | Alpha |
 | Home server and sync | Next |
-| Desktop apps, browser extension, passkeys, Android | Planned |
+| Browser extension, passkeys, Android, Linux and macOS apps | Planned |
 
 The core already covers hybrid post-quantum key exchange and signatures, conflict-aware sync, device pairing by QR code, and more importers.
 
@@ -181,6 +226,9 @@ cargo test --workspace
 backend/     v1 server: Node.js 22, Express, SQLite
 frontend/    v1 web app: React 18, Vite, Tailwind CSS
 nginx/       HTTPS reverse proxy
+apps/desktop v2 Windows app: window, tray, clipboard, installer (Tauri 2)
+apps/ui      v2 interface (React)
+crates/app   v2 vault: storage, items, import and backup
 crates/core  v2 core: crypto, vault, sync, pairing, importers
 crates/wasm  v2 bindings for browsers
 docs/        design documents and cryptography specification

@@ -4,8 +4,8 @@ The Rust core of Sanctum v2, a self-hosted, single-user password manager:
 key derivation, encryption, the vault item format, device identities, pairing,
 merging, and imports. It does no networking, reads no files and no clock.
 
-**It has had no independent security audit.** The apps, server and browser
-extension that would use it do not exist yet.
+**It has had no independent security audit.** The desktop app uses it (through
+`crates/app`); the server and the browser extension do not exist yet.
 
 The design is described in [docs/security/crypto.md](../../docs/security/crypto.md).
 
@@ -22,6 +22,7 @@ The design is described in [docs/security/crypto.md](../../docs/security/crypto.
 | `devices` | the signed device list |
 | `pairing` | adding a device by QR code |
 | `import` | Bitwarden, KeePass, CSV exports and Sanctum v1 |
+| `backup` | encrypted and plain backup files |
 | `generator` | passwords, passphrases, strength score, HIBP helpers |
 | `secret`, `error` | `SecretKey32` and `CoreError` |
 

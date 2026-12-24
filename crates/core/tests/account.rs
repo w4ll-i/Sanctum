@@ -1170,3 +1170,60 @@ fn devlist_root_checks_the_bundle_like_unlock() {
     broken.wrapped_account_key = vec![1, 2, 3];
     assert!(devlist_root(PASSWORD, &broken).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// The device seed at rest
+// ---------------------------------------------------------------------------
+
+#[test]
+fn device_seed_follows_the_documented_layout() {
+    use sanctum_core::account::{open_device_seed, seal_device_seed};
+    use sanctum_core::identity::DeviceIdentity;
+
+    let (_, acc) = create_account("pw", KdfParams::MIN).unwrap();
+    let device = DeviceIdentity::generate();
+    let id = device.public().id();
+    let sealed = seal_device_seed(&acc, &device);
+
+    let mut aad = b"sanctum/v2/device-seed".to_vec();
+    aad.extend(acc.account_id.as_bytes());
+    aad.extend(id.0);
+    let seed = sanctum_core::aead::open(acc.account_key(), &sealed, &aad).unwrap();
+    assert_eq!(seed.as_slice(), device.seed().as_slice());
+
+    let opened = open_device_seed(&acc, &id, &sealed).unwrap();
+    assert_eq!(opened.public(), device.public());
+}
+
+#[test]
+fn device_seed_is_bound_to_its_account_and_device() {
+    use sanctum_core::account::{open_device_seed, seal_device_seed};
+    use sanctum_core::aead::seal;
+    use sanctum_core::identity::DeviceIdentity;
+
+    let (_, acc) = create_account("pw", KdfParams::MIN).unwrap();
+    let (_, other) = create_account("pw", KdfParams::MIN).unwrap();
+    let (device, stranger) = (DeviceIdentity::generate(), DeviceIdentity::generate());
+    let (id, stranger_id) = (device.public().id(), stranger.public().id());
+    let sealed = seal_device_seed(&acc, &device);
+
+    let open = |acc, id, sealed: &[u8]| open_device_seed(acc, id, sealed).map(|_| ());
+    assert_eq!(open(&other, &id, &sealed), Err(CoreError::Decrypt));
+    assert_eq!(open(&acc, &stranger_id, &sealed), Err(CoreError::Decrypt));
+    assert!(matches!(
+        open(&acc, &id, &sealed[..10]),
+        Err(CoreError::Malformed(_))
+    ));
+
+    // Authentic, but not the seed of that device, or not a seed.
+    let mut aad = b"sanctum/v2/device-seed".to_vec();
+    aad.extend(acc.account_id.as_bytes());
+    aad.extend(id.0);
+    for content in [stranger.seed().as_slice(), &[1u8; 31]] {
+        let sealed = seal(acc.account_key(), content, &aad);
+        assert!(matches!(
+            open(&acc, &id, &sealed),
+            Err(CoreError::Malformed(_))
+        ));
+    }
+}

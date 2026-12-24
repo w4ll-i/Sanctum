@@ -43,7 +43,7 @@ pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Most items (folders included) one import can produce.
 pub const MAX_ITEMS: usize = 100_000;
 /// Most URLs, custom fields or old passwords in one item.
-const MAX_PER_ITEM: usize = 256;
+pub const MAX_PER_ITEM: usize = 256;
 /// Most URLs, custom fields or old passwords in a whole import.
 const MAX_NESTED_TOTAL: usize = 500_000;
 /// Deepest accepted folder path, and XML element nesting.
@@ -134,27 +134,27 @@ pub fn import_sanctum_v1(
     Ok(vault.finish())
 }
 
-fn check_size(data: &[u8]) -> Result<(), CoreError> {
+pub(crate) fn check_size(data: &[u8]) -> Result<(), CoreError> {
     if data.len() > MAX_INPUT_BYTES {
         return Err(CoreError::Malformed("import file is too large".into()));
     }
     Ok(())
 }
 
-fn import_error(message: impl Into<String>) -> CoreError {
+pub(crate) fn import_error(message: impl Into<String>) -> CoreError {
     CoreError::Import(message.into())
 }
 
-fn too_many_items() -> CoreError {
+pub(crate) fn too_many_items() -> CoreError {
     CoreError::Malformed("import file holds too many items".into())
 }
 
-fn too_large_item() -> CoreError {
+pub(crate) fn too_large_item() -> CoreError {
     CoreError::Malformed("import file holds too many URLs, fields or old passwords".into())
 }
 
 /// Position and category only: `serde_json`'s own message can quote the input.
-fn json_error(error: &serde_json::Error) -> CoreError {
+pub(crate) fn json_error(error: &serde_json::Error) -> CoreError {
     import_error(format!(
         "invalid JSON ({:?} error at line {}, column {})",
         error.classify(),

@@ -1,0 +1,43 @@
+[package]
+name = "sanctum-desktop"
+version = "2.0.0-alpha.1"
+edition = "2021"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+description = "Sanctum, a local password manager"
+publish = false
+
+# A workspace of its own: the core's checks do not need a window system.
+[workspace]
+
+[[bin]]
+name = "sanctum"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.6", features = [] }
+
+[dependencies]
+sanctum-app = { path = "../../../crates/app" }
+sanctum-core = { path = "../../../crates/core" }
+arboard = { version = "3.7", default-features = false }
+serde = { version = "1", features = ["derive"] }
+sys-locale = "0.3"
+tauri = { version = "2.11", features = ["tray-icon"] }
+tauri-plugin-dialog = "2.7"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2.4"
+tempfile = "3.27"
+ureq = "3.6"
+uuid = "1"
+zeroize = { version = "1", features = ["serde"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+overflow-checks = true
+strip = true

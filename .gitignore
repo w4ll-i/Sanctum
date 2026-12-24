@@ -8,6 +8,10 @@ nginx/certs/
 
 # Rust / WASM
 /target
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/schemas/
+/apps/ui/dist/
+/apps/ui/dist-demo/
 crates/wasm/pkg/
 crates/wasm/pkg-default/
 
