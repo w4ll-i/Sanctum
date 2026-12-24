@@ -425,7 +425,8 @@ fn the_generator_works_while_locked() {
     };
     let password = app.generate_password(&options).unwrap();
     assert_eq!(password.chars().count(), 24);
-    assert_eq!(app.score_password(&password), 4);
+    // Three equal characters in a row, by chance, cost a point.
+    assert!(app.score_password(&password) >= 3);
     assert!(app.score_password("password") < 2);
     options.length = 2;
     assert_eq!(code(app.generate_password(&options)), "invalid");
