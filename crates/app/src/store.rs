@@ -428,7 +428,7 @@ pub(crate) fn lock_folder(folder: &Path) -> Result<File, AppError> {
         .open(folder.join("vault.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => Err(AppError::Io(
+        Err(fs::TryLockError::WouldBlock) => Err(AppError::AlreadyExists(
             "Sanctum is already running with this vault.".into(),
         )),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),

@@ -45,7 +45,7 @@ pub const MAX_ITEMS: usize = 100_000;
 /// Most URLs, custom fields or old passwords in one item.
 pub const MAX_PER_ITEM: usize = 256;
 /// Most URLs, custom fields or old passwords in a whole import.
-pub(crate) const MAX_NESTED_TOTAL: usize = 500_000;
+const MAX_NESTED_TOTAL: usize = 500_000;
 /// Deepest accepted folder path, and XML element nesting.
 const MAX_DEPTH: usize = 64;
 /// Warnings kept; the rest is only counted.

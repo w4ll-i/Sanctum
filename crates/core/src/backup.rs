@@ -38,7 +38,7 @@ use crate::account::random_salt;
 use crate::aead::{open, seal, OVERHEAD};
 use crate::import::{
     check_size, import_error, json_error, too_large_item, too_many_items, MAX_INPUT_BYTES,
-    MAX_ITEMS, MAX_NESTED_TOTAL, MAX_PER_ITEM,
+    MAX_ITEMS, MAX_PER_ITEM,
 };
 use crate::kdf::{derive_master_key, hkdf32, KdfParams};
 use crate::vault::envelope::json_size;
@@ -319,7 +319,6 @@ fn check_items(items: &[Item]) -> Result<(), CoreError> {
         return Err(too_many_items());
     }
     let mut ids = HashSet::with_capacity(items.len());
-    let mut nested = [0usize; 3];
     for item in items {
         if item.id.is_nil() || !ids.insert(item.id) {
             return Err(CoreError::Malformed(
@@ -331,11 +330,10 @@ fn check_items(items: &[Item]) -> Result<(), CoreError> {
             _ => 0,
         };
         let sizes = [uris, item.custom_fields.len(), item.password_history.len()];
-        for (total, size) in nested.iter_mut().zip(sizes) {
-            *total += size;
-            if size > MAX_PER_ITEM || *total > MAX_NESTED_TOTAL {
-                return Err(too_large_item());
-            }
+        // No limit on the total, unlike other imports: a vault can grow past it,
+        // and must stay exportable. `check_shape` bounds the file.
+        if sizes.iter().any(|&size| size > MAX_PER_ITEM) {
+            return Err(too_large_item());
         }
         let icon_fits = match &item.icon {
             Some(Icon::Custom { data, .. }) => data.len() <= MAX_CUSTOM_ICON_BYTES,

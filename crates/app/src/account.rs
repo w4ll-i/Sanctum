@@ -187,6 +187,17 @@ impl App {
         }))
     }
 
+    /// Proves the master password again, before something that depends on it. See
+    /// [`Job`].
+    pub fn check_password_job<'a>(&self, password: &'a str) -> Result<Job<'a, ()>, AppError> {
+        self.session()?;
+        let bundle = self.bundle()?;
+        Ok(self.job(move || {
+            account::unlock(password, &bundle)?;
+            Ok(Box::new(|_: &mut App| Ok(())) as Finish<'a, _>)
+        }))
+    }
+
     /// Also answers while the vault is locked.
     pub fn has_recovery_key(&self) -> Result<bool, AppError> {
         Ok(self.bundle()?.recovery_wrapped_account_key.is_some())

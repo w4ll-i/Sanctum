@@ -296,6 +296,25 @@ fn a_backup_inside_a_backup_is_refused() {
     );
 }
 
+/// More elements in all than another manager's file may bring in one import.
+#[test]
+fn a_vault_with_very_many_fields_can_be_exported() {
+    let field = CustomField {
+        name: String::new(),
+        value: String::new(),
+        hidden: false,
+    };
+    let vault: Vec<Item> = (1..=2_000)
+        .map(|id| {
+            let mut item = item(id, ItemKind::SecureNote);
+            item.custom_fields = vec![field.clone(); MAX_PER_ITEM];
+            item
+        })
+        .collect();
+    let file = write_plain(&vault).unwrap();
+    assert!(read(&file, None).is_ok());
+}
+
 #[test]
 fn the_import_limits_apply_to_reading_and_writing() {
     let refused = |vault: &[Item]| {

@@ -268,7 +268,7 @@ const FOLDER_VARIABLE: &str = "SANCTUM_TEST_FOLDER";
 fn second_process() {
     if let Some(folder) = std::env::var_os(FOLDER_VARIABLE) {
         let error = App::open(Path::new(&folder)).err().expect("refused");
-        assert_eq!(error.code(), "io");
+        assert_eq!(error.code(), "already_exists");
         assert!(error.message().contains("already running"));
     }
 }
@@ -339,6 +339,20 @@ fn a_job_leaves_the_application_free_and_a_lock_cancels_it() {
     let mut app = app.into_inner().unwrap();
     app.lock();
     app.unlock(OTHER_PASSWORD).unwrap();
+}
+
+#[test]
+fn the_password_can_be_checked_alone() {
+    let mut test = Test::new();
+    let app = &mut test.app;
+    app.check_password_job(PASSWORD).unwrap().run(app).unwrap();
+    let wrong = app.check_password_job("wrong password").unwrap();
+    assert_eq!(code(wrong.run(app)), "wrong_password");
+    app.lock();
+    assert_eq!(
+        app.check_password_job(PASSWORD).err().unwrap().code(),
+        "locked"
+    );
 }
 
 #[test]
